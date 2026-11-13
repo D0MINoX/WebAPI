@@ -20,11 +20,13 @@ namespace WebAPI
          private readonly ApplicationDbContext _context;
         private readonly IConfiguration _configuration;
         private readonly string _connectionString;
-        public MeditationsController(ApplicationDbContext context, IConfiguration configuration)
+        private readonly ILogger<MeditationsController> _logger;
+        public MeditationsController(ApplicationDbContext context, IConfiguration configuration, ILogger<MeditationsController> logger)
         {
             _context = context;
             _configuration = configuration;
             _connectionString = _configuration.GetConnectionString("DefaultConnection");
+            _logger = logger;
         }
         [AllowAnonymous]
         [HttpGet("search")]
@@ -91,7 +93,8 @@ namespace WebAPI
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { message = "Błąd bazy danych.", details = ex.Message });
+                _logger.LogError(ex, "Nie udało się zapisać modlitwy.");
+                return Problem(title: "Nie udało się zapisać modlitwy.", statusCode: 500);
             }
         }
     }

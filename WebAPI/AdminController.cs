@@ -2,6 +2,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Net;
+using System.Security.Claims;
 using WebAPI.Data;
 using WebAPI.Models;
 
@@ -13,15 +14,42 @@ namespace WebAPI
     {
         private readonly ApplicationDbContext _context;
         private readonly IConfiguration _configuration;
-        public AdminController(ApplicationDbContext context, IConfiguration configuration)
+        private readonly ILogger<AdminController> _logger;
+        public AdminController(ApplicationDbContext context, IConfiguration configuration, ILogger<AdminController> logger)
         {
             _context = context;
             _configuration = configuration;
+            _logger = logger;
+        }
+
+        private IQueryable<User> ManagedUsers(int actorRole, int actorId)
+        {
+            if (actorRole == 0)
+                return _context.Users;
+
+            var users = _context.Users.Where(user => user.Role > actorRole);
+            if (actorRole == 1)
+                return users;
+
+            var ownRosaries = _context.UsersRosary
+                .Where(membership => membership.UserId == actorId && membership.isAuthorized)
+                .Select(membership => membership.RosaryId);
+            return users.Where(user => user.UserRosaries.Any(membership => ownRosaries.Contains(membership.RosaryId)));
+        }
+
+        private bool TryGetActor(out int role, out int id)
+        {
+            bool hasRole = int.TryParse(User.FindFirstValue(ClaimTypes.Role), out role);
+            bool hasId = int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out id);
+            return hasRole && hasId;
         }
         [Authorize(Roles = "0,1,2")]
         [HttpGet("{rosaryId}/usersShow")]
         public async Task<IActionResult> UserShow(int rosaryId)
         {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+                return Forbid();
+
             var names = await _context.UsersRosary
                 .Where(ur => ur.RosaryId == rosaryId && ur.User.Role > 2)
                 .Select(ur => new
@@ -67,6 +95,9 @@ namespace WebAPI
         [HttpPut("{userId}/Authorization/{rosaryId}")]
         public async Task<IActionResult> UserAuthorization(int userId, int rosaryId)
         {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+                return Forbid();
+
             var membership = await _context.UsersRosary.FirstOrDefaultAsync(ur => ur.UserId == userId && ur.RosaryId == rosaryId);
 
             if (membership == null)
@@ -82,6 +113,8 @@ namespace WebAPI
         [HttpDelete("delete-membership/{userId}/{rosaryId}")]
         public async Task<IActionResult> DeleteMembership(int userId, int rosaryId)
         {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+                return Forbid();
 
             var membership = await _context.UsersRosary
                 .FirstOrDefaultAsync(ur => ur.UserId == userId && ur.RosaryId == rosaryId);
@@ -148,7 +181,10 @@ namespace WebAPI
         [HttpGet("usersShow/{UserRole}")]
         public async Task<IActionResult> UsersPrivilagiesShow(int UserRole)
         {
-            var users = await _context.Users
+            if (!TryGetActor(out int actorRole, out int actorId))
+                return Unauthorized();
+
+            var users = await ManagedUsers(actorRole, actorId)
                 .Where(ur => ur.Role>=UserRole)
                 .Select(ur => new
                 {
@@ -242,14 +278,19 @@ namespace WebAPI
         [HttpPut("UpdatePermissions")]
         public async Task<IActionResult> UpdatePermissions([FromBody] UpdateUserRequest request)
         {
-            var user = await _context.Users.FirstOrDefaultAsync(ur => ur.Id == request.Id);
-            if (user == null) return NotFound();
+            if (!TryGetActor(out int actorRole, out int actorId))
+                return Unauthorized();
+            if (request.Role < actorRole)
+                return Forbid();
 
-            user.Role = request.Role;
-            user.canSendSMS = request.CanSendSMS;
-            user.TokenVersion++;
-            await _context.SaveChangesAsync();
-            return Ok();
+            var target = ManagedUsers(actorRole, actorId).Where(user => user.Id == request.Id);
+            var updated = await target
+                .Where(user => user.Role != request.Role || user.canSendSMS != request.CanSendSMS)
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(user => user.Role, request.Role)
+                    .SetProperty(user => user.canSendSMS, request.CanSendSMS)
+                    .SetProperty(user => user.TokenVersion, user => user.TokenVersion + 1));
+            return updated > 0 || await target.AnyAsync() ? Ok() : NotFound();
         }
         [Authorize(Roles ="0")]
         [HttpGet("ConsentsShow")]
@@ -279,6 +320,8 @@ namespace WebAPI
         [HttpDelete("deleteExternalNumber/{userId}/{rosaryId}")]
         public async Task<IActionResult> DeleteExternalNumber(int userId, int rosaryId)
         {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+                return Forbid();
 
             var membership = await _context.ExternalMembers
                 .FirstOrDefaultAsync(ur => ur.Id == userId && ur.RosaryId == rosaryId);
@@ -296,6 +339,9 @@ namespace WebAPI
         [HttpPost("AddExternalMember")]
         public async Task<IActionResult> AddExternalMember([FromBody] ExternalMemberRequest request)
         {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, request.RosaryId))
+                return Forbid();
+
             using var transaction = await _context.Database.BeginTransactionAsync();
             try
             {
@@ -328,7 +374,8 @@ namespace WebAPI
             catch (Exception ex)
             {
                 await transaction.RollbackAsync();
-                return BadRequest($"Błąd: {ex.ToString()}");
+                _logger.LogError(ex, "Nie udało się dodać uczestnika zewnętrznego.");
+                return Problem(title: "Nie udało się dodać uczestnika zewnętrznego.", statusCode: 500);
             }
         }
         [Authorize(Roles = "0,1,2")]
@@ -337,6 +384,9 @@ namespace WebAPI
         {
             var user= await _context.ExternalMembers.FirstOrDefaultAsync(ur => ur.Id == request.Id);
             if (user == null) return NotFound();
+            if (!await RosaryAccess.CanAccessAsync(_context, User, user.RosaryId))
+                return Forbid();
+
             user.Name = request.Name;
             user.Surname = request.Surname;
             user.PhoneNumber = request.PhoneNumber;
@@ -348,7 +398,10 @@ namespace WebAPI
         [HttpDelete("deleteUser")]
         public async Task<IActionResult> DeleteAccount([FromBody] DeleteRequest request)
         {
-            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == request.Id);
+            if (!TryGetActor(out int actorRole, out int actorId))
+                return Unauthorized();
+
+            var user = await ManagedUsers(actorRole, actorId).FirstOrDefaultAsync(u => u.Id == request.Id);
 
             if (user == null)
             {

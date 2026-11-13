@@ -13,6 +13,8 @@ using WebAPI.Models;
 [Route("api/[controller]")]
 public class AuthController : ControllerBase
 {
+    internal const string TokenVersionClaim = "token_version";
+
     private readonly ApplicationDbContext _context;
     private readonly IConfiguration _configuration;
     public AuthController(ApplicationDbContext context, IConfiguration configuration)
@@ -32,6 +34,11 @@ public class AuthController : ControllerBase
             return Unauthorized("Nieprawidłowy login lub hasło"); // Poprawiamy komunikat
         }
 
+        return Ok(new { Token = CreateToken(user) });
+    }
+
+    private string CreateToken(User user)
+    {
         var tokenHandler = new JwtSecurityTokenHandler();
         var key = Encoding.ASCII.GetBytes(_configuration["JwtSettings:SecretKey"]);
 
@@ -42,17 +49,15 @@ public class AuthController : ControllerBase
             new Claim(ClaimTypes.Name, user.Name+" "+user.Surname),
             new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new Claim(ClaimTypes.Role, user.Role.ToString()),
-            new Claim(ClaimTypes.Email,user.Username.ToString())
+            new Claim(ClaimTypes.Email, user.Username),
+            new Claim(TokenVersionClaim, user.TokenVersion.ToString(), ClaimValueTypes.Integer)
            
         }),
             Expires = DateTime.UtcNow.AddYears(1), 
             SigningCredentials = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256Signature)
         };
 
-        var token = tokenHandler.CreateToken(tokenDescriptor);
-        var tokenString = tokenHandler.WriteToken(token);
-    
-        return Ok(new { Token = tokenString });
+        return tokenHandler.WriteToken(tokenHandler.CreateToken(tokenDescriptor));
     }
     [AllowAnonymous]
     [HttpPost("register")]
@@ -120,45 +125,30 @@ public class AuthController : ControllerBase
     }
     [HttpPut("Edit")]
     public async Task<IActionResult> Edit([FromBody] EditRequest request) {
-        var User = await _context.Users.FirstOrDefaultAsync(ur => ur.Id == request.id);
-        if (User == null)
-        {
-            return NotFound("Błąd bazy danych");
-        }
-        User.Name = request.Name;
-        User.Surname = request.Surname;
-        User.Username = request.Email;
+        if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int userId))
+            return Unauthorized();
+        if (request.id != userId)
+            return Forbid();
+
+        var user = await _context.Users.FindAsync(userId);
+        if (user == null)
+            return NotFound();
+
+        user.Name = request.Name;
+        user.Surname = request.Surname;
+        user.Username = request.Email;
         await _context.SaveChangesAsync();
-        var tokenHandler = new JwtSecurityTokenHandler();
-        var key = Encoding.ASCII.GetBytes(_configuration["JwtSettings:SecretKey"]);
-
-        var tokenDescriptor = new SecurityTokenDescriptor
-        {
-            Subject = new ClaimsIdentity(new[]
-            {
-            new Claim(ClaimTypes.Name, User.Name + " " + User.Surname),
-            new Claim(ClaimTypes.NameIdentifier, User.Id.ToString()),
-            new Claim(ClaimTypes.Role, User.Role.ToString()),
-            new Claim(ClaimTypes.Email, User.Username)
-        }),
-            Expires = DateTime.UtcNow.AddYears(1),
-            SigningCredentials = new SigningCredentials(
-                new SymmetricSecurityKey(key),
-                SecurityAlgorithms.HmacSha256Signature)
-        };
-
-        var token = tokenHandler.CreateToken(tokenDescriptor);
-        var tokenString = tokenHandler.WriteToken(token);
-
-        return Ok(new
-        {
-            token = tokenString
-        });
+        return Ok(new { Token = CreateToken(user) });
     }
     [HttpPut("changePassword")]
     public async Task<IActionResult> ChangePassword([FromBody] EditPasswordRequest request)
     {
-        var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == request.Id);
+        if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int userId))
+            return Unauthorized();
+        if (request.Id != userId)
+            return Forbid();
+
+        var user = await _context.Users.FindAsync(userId);
 
         if (user == null || !VerifyPassword(request.OldPassword, user.PasswordHash))
         {
@@ -186,7 +176,12 @@ public class AuthController : ControllerBase
     [HttpDelete("delete")]
     public async Task<IActionResult> DeleteAccount([FromBody] DeleteRequest request)
     {
-        var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == request.Id);
+        if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int userId))
+            return Unauthorized();
+        if (request.Id != userId)
+            return Forbid();
+
+        var user = await _context.Users.FindAsync(userId);
 
         if (user == null || !VerifyPassword(request.Password, user.PasswordHash))
         {

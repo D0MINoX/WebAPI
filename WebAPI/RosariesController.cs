@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using System.Security.Claims;
 using WebAPI.Data;
 using WebAPI.Models;
 
@@ -20,7 +21,11 @@ namespace WebAPI
             [HttpGet("user/{userId}/rosaries")]
         public async Task<ActionResult<IEnumerable<string>>> GetUserRosaryNames(int userId)
         {
-           
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int actorId))
+                return Unauthorized();
+            if (userId != actorId && !User.IsInRole("0") && !User.IsInRole("1"))
+                return Forbid();
+
             var names = await _context.UsersRosary
                 .Include(ur => ur.Rosary)
                 .Where(ur => ur.UserId == userId && ur.isAuthorized)
@@ -78,11 +83,17 @@ namespace WebAPI
         [HttpPost("JoinRosary")]
         public async Task<ActionResult<IEnumerable<bool>>> JoinRosary([FromBody] RosaryJoinRequest request)
         {
-            if (await _context.UsersRosary.AnyAsync(u => u.RosaryId == request.RosaryId && u.UserId == request.UserId))
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int userId))
+                return Unauthorized();
+            if (request.UserId != userId)
+                return Forbid();
+            if (!await _context.Rosary.AnyAsync(r => r.Id == request.RosaryId))
+                return NotFound("Nie znaleziono róży.");
+            if (await _context.UsersRosary.AnyAsync(u => u.RosaryId == request.RosaryId && u.UserId == userId))
                 return BadRequest("użytkownik już został wpisany do tej róży");
             var newRosaryConn = new UsersRosary
             {
-                UserId = request.UserId,
+                UserId = userId,
                 RosaryId = request.RosaryId
             };
             _context.UsersRosary.Add(newRosaryConn);

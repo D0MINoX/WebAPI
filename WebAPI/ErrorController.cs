@@ -7,6 +7,7 @@ using WebAPI.Models;
 namespace WebAPI.Controllers
 {
     [ApiController]
+    [Authorize(Roles = "0")]
     [Route("api/[controller]")]
     public class ErrorController : ControllerBase
     {

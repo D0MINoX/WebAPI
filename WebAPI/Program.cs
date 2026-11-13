@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using System.Security.Claims;
 using System.Text;
 using WebAPI.Data;
 
@@ -41,6 +42,25 @@ builder.Services.AddAuthentication(options =>
 
     options.Events = new JwtBearerEvents
     {
+        OnTokenValidated = async context =>
+        {
+            var claims = context.Principal!;
+            if (!int.TryParse(claims.FindFirstValue(ClaimTypes.NameIdentifier), out int userId)
+                || !int.TryParse(claims.FindFirstValue(ClaimTypes.Role), out int role)
+                || !int.TryParse(claims.FindFirstValue(AuthController.TokenVersionClaim), out int version))
+            {
+                context.Fail("Invalid session.");
+                return;
+            }
+
+            var db = context.HttpContext.RequestServices.GetRequiredService<ApplicationDbContext>();
+            var current = await db.Users
+                .Where(user => user.Id == userId)
+                .Select(user => new { user.Role, user.TokenVersion })
+                .SingleOrDefaultAsync(context.HttpContext.RequestAborted);
+            if (current == null || current.Role != role || current.TokenVersion != version)
+                context.Fail("Session no longer valid.");
+        },
         OnChallenge = context =>
         {
             context.HandleResponse();

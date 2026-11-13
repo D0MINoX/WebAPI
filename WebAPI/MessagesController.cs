@@ -1,5 +1,7 @@
 ﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.AspNetCore.Authorization;
+using System.Security.Claims;
 using WebAPI.Data;
 using WebAPI.Models;
 namespace WebAPI
@@ -8,17 +10,18 @@ namespace WebAPI
     [Route("api/[controller]")]
     public class MessagesController:ControllerBase
     {
+        private static readonly TimeZoneInfo MessageTimeZone = TimeZoneInfo.FindSystemTimeZoneById("Europe/Warsaw");
         private readonly ApplicationDbContext _context;
-        private readonly IConfiguration _configuration;
-        public MessagesController(ApplicationDbContext context, IConfiguration configuration)
+        public MessagesController(ApplicationDbContext context)
         {
             _context = context;
-            _configuration = configuration;
         }
         [HttpGet("getMessages/{rosaryId}")]
         public async Task<IActionResult> GetMessages(int rosaryId)
         {
-          
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+                return Forbid();
+
             var messages = await _context.RosaryMessages.Where(ur => ur.RosaryId == rosaryId).Select(ur => ur).ToListAsync();
             if (messages.Any())
             {
@@ -33,35 +36,55 @@ namespace WebAPI
 
         }
         [HttpPost("newMessage")]
-        public async Task<IActionResult> newMessage([FromBody] RosaryMessages message)
+        [Authorize(Roles = "0,1,2")]
+        public async Task<IActionResult> newMessage([FromBody] NewRosaryMessage request)
         {
-            using var transaction = await _context.Database.BeginTransactionAsync();
-            try {
-                _context.RosaryMessages.Add(message);
-                await _context.SaveChangesAsync();
-                await transaction.CommitAsync();
-                return Ok();
-            }catch(Exception ex)
+            if (!await RosaryAccess.CanAccessAsync(_context, User, request.RosaryId))
+                return Forbid();
+            if (!await _context.Rosary.AnyAsync(rosary => rosary.Id == request.RosaryId))
+                return NotFound();
+            if (string.IsNullOrWhiteSpace(request.MessageTitle) || string.IsNullOrWhiteSpace(request.MessageBody))
+                return BadRequest("Tytuł i treść wiadomości są wymagane.");
+
+            _context.RosaryMessages.Add(new RosaryMessages
             {
-                await transaction.RollbackAsync();
-                return BadRequest($"Błąd: {ex.Message}");
-            }
+                RosaryId = request.RosaryId,
+                MessageTitle = request.MessageTitle,
+                MessageBody = request.MessageBody,
+                AuthorName = User.Identity?.Name ?? "Użytkownik",
+                CreatedAt = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, MessageTimeZone)
+            });
+            await _context.SaveChangesAsync();
+            return Ok();
         }
         [HttpGet("GetExternalNumbers/{rosaryId}")]
+        [Authorize(Roles = "0,1,2")]
         public async Task<IActionResult> getExternalNumbers(int rosaryId)
         {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+                return Forbid();
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int userId))
+                return Unauthorized();
+            if (!await _context.Users.AnyAsync(user => user.Id == userId && user.canSendSMS))
+                return Forbid();
+
             var phoneNumbers = await _context.ExternalMembers.Where(ur=>ur.RosaryId==rosaryId).Select(ur => ur.PhoneNumber).ToListAsync();
            
                 return Ok(phoneNumbers);
           
         }
         [HttpGet("GetAdminExternalNumbers/{rosaryId}")]
+        [Authorize(Roles = "0,1,2")]
         public async Task<IActionResult> getAdminExternalNumbers(int rosaryId)
         {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+                return Forbid();
+
             var phoneNumbers = await _context.ExternalMembers.Where(ur => ur.RosaryId == rosaryId).ToListAsync();
 
             return Ok(phoneNumbers);
 
         }
+        public sealed record NewRosaryMessage(int RosaryId, string MessageTitle, string MessageBody);
     }
 }
