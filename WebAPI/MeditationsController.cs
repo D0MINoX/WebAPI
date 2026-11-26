@@ -17,16 +17,71 @@ namespace WebAPI
     [Route("api/[controller]")]
     public class MeditationsController:ControllerBase
     {
+        private static readonly Dictionary<string, string> MysteryAudioFolders = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Zwiastowanie Najświętszej Maryi Pannie"] = "01_Zwiastowanie",
+            ["Nawiedzenie św. Elżbiety"] = "02_Nawiedzenie",
+            ["Narodzenie Pana Jezusa"] = "03_Narodzenie",
+            ["Ofiarowanie Pana Jezusa w świątyni"] = "04_Ofiarowanie",
+            ["Odnalezienie Pana Jezusa w świątyni"] = "05_Odnalezienie",
+            ["Chrzest Pana Jezusa w Jordanie"] = "06_Chrzest_w_Jordanie",
+            ["Objawienie się Pana Jezusa w Kanie Galilejskiej"] = "07_Kana_Galilejska",
+            ["Głoszenie Królestwa Bożego i wzywanie do nawrócenia"] = "08_Gloszenie_Krolestwa",
+            ["Przemienienie na górze Tabor"] = "09_Przemienienie_Tabor",
+            ["Ustanowienie Eucharystii"] = "10_Ustanowienie_Eucharystii",
+            ["Modlitwa Pana Jezusa w Ogrójcu"] = "11_Modlitwa_w_Ogrojcu",
+            ["Biczowanie Pana Jezusa"] = "12_Biczowanie",
+            ["Cierniem ukoronowanie Pana Jezusa"] = "13_Cierniem_ukoronowanie",
+            ["Dźwiganie krzyża na Kalwarię"] = "14_Droga_krzyzowa",
+            ["Ukrzyżowanie i śmierć Pana Jezusa"] = "15_Ukrzyzowanie",
+            ["Zmartwychwstanie Pana Jezusa"] = "16_Zmartwychwstanie",
+            ["Wniebowstąpienie Pana Jezusa"] = "17_Wniebowstapienie",
+            ["Zesłanie Ducha Świętego"] = "18_Zeslanie_Ducha_Swietego",
+            ["Wniebowzięcie Najświętszej Maryi Panny"] = "19_Wniebowziecie",
+            ["Ukoronowanie Najświętszej Maryi Panny na Królową Nieba i Ziemi"] = "20_Ukoronowanie"
+        };
+
          private readonly ApplicationDbContext _context;
         private readonly IConfiguration _configuration;
         private readonly string _connectionString;
         private readonly ILogger<MeditationsController> _logger;
-        public MeditationsController(ApplicationDbContext context, IConfiguration configuration, ILogger<MeditationsController> logger)
+        private readonly IWebHostEnvironment _env;
+        public MeditationsController(ApplicationDbContext context, IConfiguration configuration, ILogger<MeditationsController> logger, IWebHostEnvironment env)
         {
             _context = context;
             _configuration = configuration;
             _connectionString = _configuration.GetConnectionString("DefaultConnection");
             _logger = logger;
+            _env = env;
+        }
+
+        [AllowAnonymous]
+        [HttpGet("audio")]
+        public IActionResult GetMeditationAudio([FromQuery] int date, [FromQuery] string title)
+        {
+            if (date < 0 || date > 31 || string.IsNullOrWhiteSpace(title))
+            {
+                return BadRequest("Nieprawidłowy dzień lub tytuł tajemnicy.");
+            }
+
+            if (!MysteryAudioFolders.TryGetValue(title.Trim(), out string? folderName))
+            {
+                return NotFound("Nieznana tajemnica różańcowa.");
+            }
+
+            string configuredRoot = _configuration["AudioStorage:RootPath"] ?? "audio";
+            string audioRoot = Path.IsPathRooted(configuredRoot)
+                ? configuredRoot
+                : Path.Combine(_env.ContentRootPath, configuredRoot);
+
+            string filePath = Path.Combine(audioRoot, folderName, $"dzien_{date:D2}.mp3");
+            if (!System.IO.File.Exists(filePath))
+            {
+                return NotFound("Brak nagrania audio dla wybranego dnia.");
+            }
+
+            Response.Headers.CacheControl = "public, max-age=2592000";
+            return PhysicalFile(filePath, "audio/mpeg", enableRangeProcessing: true);
         }
         [AllowAnonymous]
         [HttpGet("search")]

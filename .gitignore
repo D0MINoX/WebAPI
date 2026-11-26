@@ -361,3 +361,7 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Meditation MP3 audio files (deployed separately on server)
+WebAPI/audio/
+audio/
