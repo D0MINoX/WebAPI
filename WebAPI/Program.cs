@@ -7,7 +7,10 @@ using System.Text;
 using WebAPI.Data;
 
 var builder = WebApplication.CreateBuilder(args);
-
+builder.WebHost.UseSockets(options =>
+{
+    options.Backlog = 8192;
+});
 // Controllers + Swagger
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
