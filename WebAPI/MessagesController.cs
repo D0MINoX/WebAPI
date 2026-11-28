@@ -28,11 +28,11 @@ namespace WebAPI
         }
 
         /// <summary>
-        /// Pobiera listę wszystkich ogłoszeń opublikowanych w ramach wskazanej róży różańcowej,
+        /// Pobiera posortowaną chronologicznie listę wszystkich ogłoszeń opublikowanych w ramach wskazanej róży różańcowej,
         /// po uprzednim sprawdzeniu czy zalogowany użytkownik ma prawo dostępu do tej grupy.
         /// </summary>
         /// <param name="rosaryId">Identyfikator róży różańcowej, z której mają zostać pobrane wiadomości.</param>
-        /// <returns>Kolekcja wiadomości róży (200), kod 403 przy braku przynależności do grupy lub 404, gdy brak ogłoszeń.</returns>
+        /// <returns>Kolekcja wiadomości róży (200 — także pusta lista przy braku ogłoszeń) lub kod 403 przy braku przynależności do grupy.</returns>
         [HttpGet("getMessages/{rosaryId}")]
         public async Task<IActionResult> GetMessages(int rosaryId)
         {
@@ -43,27 +43,33 @@ namespace WebAPI
 
             var messages = await _context.RosaryMessages
                 .Where(ur => ur.RosaryId == rosaryId)
-                .Select(ur => ur)
+                .OrderBy(ur => ur.CreatedAt)
                 .ToListAsync();
 
-            if (messages.Any())
-            {
-                return Ok(messages);
-            }
-
-            return NotFound("API: nie znaleziono");
+            return Ok(messages);
         }
 
         /// <summary>
         /// Tworzy i zapisuje nowe ogłoszenie dla członków wybranej róży różańcowej,
-        /// automatycznie ustawiając imię i nazwisko autora z tokenu JWT oraz czas utworzenia w strefie <c>Europe/Warsaw</c>.
+        /// weryfikując rolę użytkownika (zelator lub wyżej), uprawnienie <c>canSendSMS</c> oraz dostęp do docelowej róży.
+        /// Automatycznie ustawia imię i nazwisko autora z tokenu JWT oraz czas utworzenia w strefie <c>Europe/Warsaw</c>.
         /// </summary>
         /// <param name="request">Dane nowej wiadomości obejmujące identyfikator róży, tytuł oraz treść ogłoszenia.</param>
-        /// <returns>Kod 200 po opublikowaniu wiadomości, 400 dla pustych pól, 403 przy braku uprawnień lub 404, gdy róża nie istnieje.</returns>
+        /// <returns>Kod 200 po opublikowaniu wiadomości, 400 dla pustych pól, 401 bez identyfikatora użytkownika, 403 przy braku uprawnień lub 404, gdy róża nie istnieje.</returns>
         [HttpPost("newMessage")]
         [Authorize(Roles = "0,1,2")]
         public async Task<IActionResult> newMessage([FromBody] NewRosaryMessage request)
         {
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int userId))
+            {
+                return Unauthorized();
+            }
+
+            if (!await _context.Users.AnyAsync(user => user.Id == userId && user.canSendSMS))
+            {
+                return Forbid();
+            }
+
             if (!await RosaryAccess.CanAccessAsync(_context, User, request.RosaryId))
             {
                 return Forbid();
@@ -71,7 +77,7 @@ namespace WebAPI
 
             if (!await _context.Rosary.AnyAsync(rosary => rosary.Id == request.RosaryId))
             {
-                return NotFound();
+                return NotFound("Nie znaleziono wskazanej róży różańcowej.");
             }
 
             if (string.IsNullOrWhiteSpace(request.MessageTitle) || string.IsNullOrWhiteSpace(request.MessageBody))
@@ -82,8 +88,8 @@ namespace WebAPI
             _context.RosaryMessages.Add(new RosaryMessages
             {
                 RosaryId = request.RosaryId,
-                MessageTitle = request.MessageTitle,
-                MessageBody = request.MessageBody,
+                MessageTitle = request.MessageTitle.Trim(),
+                MessageBody = request.MessageBody.Trim(),
                 AuthorName = User.Identity?.Name ?? "Użytkownik",
                 CreatedAt = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, MessageTimeZone)
             });

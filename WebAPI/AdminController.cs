@@ -207,12 +207,17 @@ namespace WebAPI
         [HttpPost("AddRosary")]
         public async Task<IActionResult> AddRosary([FromBody] RosaryAddRrquest request)
         {
+            if (string.IsNullOrWhiteSpace(request.Name))
+            {
+                return BadRequest("Nazwa róży jest wymagana.");
+            }
+
             using var transaction = await _context.Database.BeginTransactionAsync();
             try
             {
                 var newRosary = new Rosary
                 {
-                    Name = request.Name,
+                    Name = request.Name.Trim(),
                     ParishValue = request.Parish
                 };
 
@@ -247,11 +252,11 @@ namespace WebAPI
 
         /// <summary>
         /// Aktualizuje treść HTML oraz opcjonalny link zewnętrzny (np. YouTube) dla istniejącego rozważania
-        /// zidentyfikowanego na podstawie tytułu tajemnicy i numeru dnia miesiąca.
+        /// zidentyfikowanego na podstawie tytułu tajemnicy i numeru dnia miesiąca (dostępne wyłącznie dla administratora – rola 0).
         /// </summary>
         /// <param name="request">Model <see cref="Meditation"/> zawierający tytuł tajemnicy, numer dnia, zaktualizowaną treść i link.</param>
         /// <returns>Komunikat potwierdzający zapis zmian (200) lub kod 404, gdy nie odnaleziono wskazanego rozważania.</returns>
-        [Authorize(Roles = "0,1,2")]
+        [Authorize(Roles = "0")]
         [HttpPut("ModifyMeditation")]
         public async Task<IActionResult> ModifyMeditation([FromBody] Meditation request)
         {
@@ -264,7 +269,6 @@ namespace WebAPI
             }
 
             meditation.Content = request.Content;
-            meditation.Link = request.Link;
             await _context.SaveChangesAsync();
             return Ok(new { message = "zmieniono treść rozważania" });
         }
@@ -342,12 +346,17 @@ namespace WebAPI
         [HttpPost("AddParish")]
         public async Task<IActionResult> AddParish([FromBody] ParishAddRequest request)
         {
+            if (string.IsNullOrWhiteSpace(request.Name))
+            {
+                return BadRequest("Nazwa parafii jest wymagana.");
+            }
+
             using var transaction = await _context.Database.BeginTransactionAsync();
             try
             {
                 var newParish = new Parish
                 {
-                    Name = request.Name,
+                    Name = request.Name.Trim(),
                 };
 
                 _context.Parishes.Add(newParish);
@@ -364,7 +373,7 @@ namespace WebAPI
                 await _context.SaveChangesAsync();
 
                 await transaction.CommitAsync();
-                return Ok(new { message = "Utworzono różę" });
+                return Ok(new { message = "Utworzono parafię" });
             }
             catch (Exception ex)
             {
@@ -580,5 +589,360 @@ namespace WebAPI
                 return StatusCode(500, $"Błąd: {ex.Message} | Inner: {ex.InnerException?.Message}");
             }
         }
+
+        /// <summary>
+        /// Pobiera szczegółowe informacje o wskazanej róży różańcowej: nazwę, przypisaną parafię, bieżącego zelatora oraz liczbę zatwierdzonych członków.
+        /// Wykorzystywane na stronie zarządzania pojedynczą różą w panelu administracyjnym.
+        /// </summary>
+        /// <param name="rosaryId">Identyfikator róży różańcowej.</param>
+        /// <returns>Obiekt szczegółów róży (200), kod 403 przy braku dostępu lub 404, gdy róża nie istnieje.</returns>
+        [Authorize(Roles = "0,1,2")]
+        [HttpGet("rosary/{rosaryId}/details")]
+        public async Task<IActionResult> GetRosaryDetails(int rosaryId)
+        {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+            {
+                return Forbid();
+            }
+
+            var rosary = await _context.Rosary
+                .Include(r => r.Parish)
+                .FirstOrDefaultAsync(r => r.Id == rosaryId);
+
+            if (rosary == null)
+            {
+                return NotFound("Nie znaleziono róży różańcowej.");
+            }
+
+            var zelator = await _context.UsersRosary
+                .Where(ur => ur.RosaryId == rosaryId && ur.isAuthorized && ur.User.Role == 2)
+                .Select(ur => new { ur.User.Id, FullName = ur.User.Name + " " + ur.User.Surname })
+                .FirstOrDefaultAsync();
+
+            int authorizedMembers = await _context.UsersRosary
+                .CountAsync(ur => ur.RosaryId == rosaryId && ur.isAuthorized && ur.User.Role >= 2);
+            int externalMembers = await _context.ExternalMembers
+                .CountAsync(em => em.RosaryId == rosaryId);
+
+            return Ok(new
+            {
+                Id = rosary.Id,
+                Name = rosary.Name,
+                ParishId = rosary.ParishValue,
+                ParishName = rosary.Parish?.Name ?? "Brak parafii",
+                ZelatorId = zelator?.Id,
+                ZelatorName = zelator?.FullName ?? "Brak przypisanego zelatora",
+                MemberCount = authorizedMembers + externalMembers
+            });
+        }
+
+        /// <summary>
+        /// Aktualizuje nazwę wskazanej róży różańcowej oraz opcjonalnie zmienia przypisanego do niej zelatora (<c>Role == 2</c>).
+        /// Dostępne dla głównego administratora oraz głównego zelatora parafii mającego dostęp do danej róży.
+        /// </summary>
+        /// <param name="rosaryId">Identyfikator edytowanej róży różańcowej.</param>
+        /// <param name="request">Nowa nazwa róży oraz opcjonalny identyfikator nowego zelatora.</param>
+        /// <returns>Potwierdzenie zapisu zmian (200), kod 400 dla pustej nazwy lub nieprawidłowego zelatora, 403 przy braku dostępu albo 404, gdy róża nie istnieje.</returns>
+        [Authorize(Roles = "0,1")]
+        [HttpPut("UpdateRosary/{rosaryId}")]
+        public async Task<IActionResult> UpdateRosary(int rosaryId, [FromBody] UpdateRosaryRequest request)
+        {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+            {
+                return Forbid();
+            }
+
+            if (string.IsNullOrWhiteSpace(request.Name))
+            {
+                return BadRequest("Nazwa róży jest wymagana.");
+            }
+
+            var rosary = await _context.Rosary.FirstOrDefaultAsync(r => r.Id == rosaryId);
+            if (rosary == null)
+            {
+                return NotFound("Nie znaleziono róży różańcowej.");
+            }
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                rosary.Name = request.Name.Trim();
+
+                if (request.ZelatorId.HasValue && request.ZelatorId.Value > 0)
+                {
+                    bool zelatorExists = await _context.Users.AnyAsync(u => u.Id == request.ZelatorId.Value && u.Role == 2);
+                    if (!zelatorExists)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest("Wybrany użytkownik nie posiada roli zelatora róży.");
+                    }
+
+                    var oldZelatorLinks = await _context.UsersRosary
+                        .Where(ur => ur.RosaryId == rosaryId && ur.User.Role == 2 && ur.UserId != request.ZelatorId.Value)
+                        .ToListAsync();
+
+                    if (oldZelatorLinks.Count > 0)
+                    {
+                        _context.UsersRosary.RemoveRange(oldZelatorLinks);
+                    }
+
+                    var newZelatorLink = await _context.UsersRosary
+                        .FirstOrDefaultAsync(ur => ur.RosaryId == rosaryId && ur.UserId == request.ZelatorId.Value);
+
+                    if (newZelatorLink == null)
+                    {
+                        _context.UsersRosary.Add(new UsersRosary
+                        {
+                            RosaryId = rosaryId,
+                            UserId = request.ZelatorId.Value,
+                            isAuthorized = true
+                        });
+                    }
+                    else
+                    {
+                        newZelatorLink.isAuthorized = true;
+                    }
+                }
+
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+                return Ok(new { message = "Zapisano zmiany w róży różańcowej." });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                _logger.LogError(ex, "Błąd aktualizacji róży {RosaryId}.", rosaryId);
+                return BadRequest($"Błąd aktualizacji róży: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Trwale usuwa wybraną różę różańcową wraz z jej wiadomościami, powiązaniami członków oraz zewnętrznymi numerami telefonów
+        /// (z zachowaniem wpisów audytowych w tabeli <c>user_consents</c>).
+        /// </summary>
+        /// <param name="rosaryId">Identyfikator róży różańcowej przeznaczonej do usunięcia.</param>
+        /// <returns>Komunikat o usunięciu róży (200), kod 403 przy braku dostępu, 404 przy braku róży lub 500 w razie błędu transakcji.</returns>
+        [Authorize(Roles = "0,1")]
+        [HttpDelete("DeleteRosary/{rosaryId}")]
+        public async Task<IActionResult> DeleteRosary(int rosaryId)
+        {
+            if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
+            {
+                return Forbid();
+            }
+
+            var rosary = await _context.Rosary.FirstOrDefaultAsync(r => r.Id == rosaryId);
+            if (rosary == null)
+            {
+                return NotFound("Nie znaleziono róży różańcowej.");
+            }
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                var externalMembers = await _context.ExternalMembers
+                    .Where(em => em.RosaryId == rosaryId)
+                    .ToListAsync();
+
+                if (externalMembers.Count > 0)
+                {
+                    var externalIds = externalMembers.Select(em => em.Id).ToList();
+                    var relatedConsents = await _context.UserConsents
+                        .Where(uc => uc.ExternalMemberId.HasValue && externalIds.Contains(uc.ExternalMemberId.Value))
+                        .ToListAsync();
+
+                    foreach (var consent in relatedConsents)
+                    {
+                        consent.ExternalMemberId = null;
+                    }
+
+                    _context.ExternalMembers.RemoveRange(externalMembers);
+                }
+
+                var messages = await _context.RosaryMessages
+                    .Where(m => m.RosaryId == rosaryId)
+                    .ToListAsync();
+                if (messages.Count > 0)
+                {
+                    _context.RosaryMessages.RemoveRange(messages);
+                }
+
+                var memberships = await _context.UsersRosary
+                    .Where(ur => ur.RosaryId == rosaryId)
+                    .ToListAsync();
+                if (memberships.Count > 0)
+                {
+                    _context.UsersRosary.RemoveRange(memberships);
+                }
+
+                _context.Rosary.Remove(rosary);
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+                return Ok(new { message = "Róża różańcowa została usunięta." });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                _logger.LogError(ex, "Błąd usuwania róży {RosaryId}.", rosaryId);
+                return Problem(title: "Nie udało się usunąć róży różańcowej.", statusCode: 500);
+            }
+        }
+
+        /// <summary>
+        /// Pobiera szczegółowy wykaz wszystkich parafii w systemie wraz z przypisanym głównym zelatorem oraz liczbą działających w parafii róż.
+        /// Dostępne wyłącznie dla głównego administratora (rola 0).
+        /// </summary>
+        /// <returns>Posortowana lista parafii z metadanymi zarządzania (200).</returns>
+        [Authorize(Roles = "0")]
+        [HttpGet("ParishesDetails")]
+        public async Task<IActionResult> GetParishesDetails()
+        {
+            var parishes = await _context.Parishes
+                .OrderBy(p => p.Name)
+                .Select(p => new
+                {
+                    Id = p.Id,
+                    Name = p.Name,
+                    RosariesCount = _context.Rosary.Count(r => r.ParishValue == p.Id),
+                    MainZelator = _context.Users
+                        .Where(u => u.Role == 1 && u.Parish == p.Id)
+                        .Select(u => new { u.Id, FullName = u.Name + " " + u.Surname })
+                        .FirstOrDefault()
+                })
+                .ToListAsync();
+
+            var result = parishes.Select(p => new
+            {
+                p.Id,
+                p.Name,
+                p.RosariesCount,
+                MainZelatorId = p.MainZelator?.Id,
+                MainZelatorName = p.MainZelator?.FullName ?? "Nieprzypisany"
+            }).ToList();
+
+            return Ok(result);
+        }
+
+        /// <summary>
+        /// Aktualizuje nazwę istniejącej parafii oraz opcjonalnie zmienia przypisanego do niej głównego zelatora (<c>Role == 1</c>).
+        /// Przekazanie <c>ZelatorId == 0</c> odpina obecnego głównego zelatora bez przypisywania nowego.
+        /// </summary>
+        /// <param name="parishId">Identyfikator edytowanej parafii.</param>
+        /// <param name="request">Nowa nazwa parafii oraz opcjonalny identyfikator głównego zelatora.</param>
+        /// <returns>Potwierdzenie zapisu zmian (200), kod 400 przy błędnych danych lub 404, gdy parafia nie istnieje.</returns>
+        [Authorize(Roles = "0")]
+        [HttpPut("UpdateParish/{parishId}")]
+        public async Task<IActionResult> UpdateParish(int parishId, [FromBody] UpdateParishRequest request)
+        {
+            if (string.IsNullOrWhiteSpace(request.Name))
+            {
+                return BadRequest("Nazwa parafii jest wymagana.");
+            }
+
+            var parish = await _context.Parishes.FirstOrDefaultAsync(p => p.Id == parishId);
+            if (parish == null)
+            {
+                return NotFound("Nie znaleziono parafii.");
+            }
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                parish.Name = request.Name.Trim();
+
+                if (request.ZelatorId.HasValue)
+                {
+                    var currentZelators = await _context.Users
+                        .Where(u => u.Role == 1 && u.Parish == parishId && u.Id != request.ZelatorId.Value)
+                        .ToListAsync();
+                    foreach (var oldZelator in currentZelators)
+                    {
+                        oldZelator.Parish = null;
+                    }
+
+                    if (request.ZelatorId.Value > 0)
+                    {
+                        var newZelator = await _context.Users
+                            .FirstOrDefaultAsync(u => u.Id == request.ZelatorId.Value && u.Role == 1);
+                        if (newZelator == null)
+                        {
+                            await transaction.RollbackAsync();
+                            return BadRequest("Wybrany użytkownik nie posiada roli głównego zelatora.");
+                        }
+
+                        newZelator.Parish = parishId;
+                    }
+                }
+
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+                return Ok(new { message = "Zapisano zmiany w parafii." });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                _logger.LogError(ex, "Błąd aktualizacji parafii {ParishId}.", parishId);
+                return BadRequest($"Błąd aktualizacji parafii: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Usuwa wskazaną parafię z bazy danych, pod warunkiem że nie są do niej przypisane żadne róże różańcowe.
+        /// Użytkownikom powiązanym wcześniej z tą parafią zeruje pole <c>Parish</c> w ramach tej samej transakcji.
+        /// </summary>
+        /// <param name="parishId">Identyfikator parafii przeznaczonej do usunięcia.</param>
+        /// <returns>Komunikat potwierdzający usunięcie (200), kod 400 przy istniejących różach lub 404, gdy parafia nie istnieje.</returns>
+        [Authorize(Roles = "0")]
+        [HttpDelete("DeleteParish/{parishId}")]
+        public async Task<IActionResult> DeleteParish(int parishId)
+        {
+            var parish = await _context.Parishes.FirstOrDefaultAsync(p => p.Id == parishId);
+            if (parish == null)
+            {
+                return NotFound("Nie znaleziono parafii.");
+            }
+
+            if (await _context.Rosary.AnyAsync(r => r.ParishValue == parishId))
+            {
+                return BadRequest("Nie można usunąć parafii, do której przypisane są róże różańcowe. Najpierw usuń wszystkie róże z tej parafii.");
+            }
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                var parishUsers = await _context.Users
+                    .Where(u => u.Parish == parishId)
+                    .ToListAsync();
+                foreach (var user in parishUsers)
+                {
+                    user.Parish = null;
+                }
+
+                _context.Parishes.Remove(parish);
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+                return Ok(new { message = "Parafia została usunięta." });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                _logger.LogError(ex, "Błąd usuwania parafii {ParishId}.", parishId);
+                return Problem(title: "Nie udało się usunąć parafii.", statusCode: 500);
+            }
+        }
+
+        /// <summary>
+        /// Rekord transportowy (DTO) przenoszący dane aktualizacji nazwy i zelatora istniejącej róży różańcowej.
+        /// </summary>
+        /// <param name="Name">Nowa nazwa róży różańcowej.</param>
+        /// <param name="ZelatorId">Opcjonalny identyfikator nowego zelatora róży (<c>Role == 2</c>).</param>
+        public sealed record UpdateRosaryRequest(string Name, int? ZelatorId);
+
+        /// <summary>
+        /// Rekord transportowy (DTO) przenoszący dane aktualizacji nazwy i głównego zelatora istniejącej parafii.
+        /// </summary>
+        /// <param name="Name">Nowa nazwa parafii.</param>
+        /// <param name="ZelatorId">Opcjonalny identyfikator głównego zelatora (<c>Role == 1</c>) lub <c>0</c>, aby odpiąć przypisanie.</param>
+        public sealed record UpdateParishRequest(string Name, int? ZelatorId);
     }
 }

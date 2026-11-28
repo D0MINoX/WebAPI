@@ -14,6 +14,7 @@ namespace WebAPI
     [Route("api/[controller]")]
     public class RosariesController : ControllerBase
     {
+        private const int MaxRosaryMembers = 20;
         private readonly ApplicationDbContext _context;
         private readonly IConfiguration _configuration;
 
@@ -33,9 +34,9 @@ namespace WebAPI
         /// Dostęp mają wyłącznie sam właściciel konta oraz główni administratorzy (role 0 i 1).
         /// </summary>
         /// <param name="userId">Identyfikator użytkownika, którego grupy różańcowe mają zostać zwrócone.</param>
-        /// <returns>Lista róż użytkownika z polami <c>Id</c> i <c>Name</c> (200), kod 401/403 przy braku uprawnień lub 404, gdy brak róż.</returns>
+        /// <returns>Lista zatwierdzonych róż użytkownika z polami <c>Id</c> i <c>Name</c> (200 — także pusta kolekcja) lub kod 401/403 przy braku uprawnień.</returns>
         [HttpGet("user/{userId}/rosaries")]
-        public async Task<ActionResult<IEnumerable<string>>> GetUserRosaryNames(int userId)
+        public async Task<ActionResult<IEnumerable<object>>> GetUserRosaryNames(int userId)
         {
             if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int actorId))
             {
@@ -57,31 +58,78 @@ namespace WebAPI
                 })
                 .ToListAsync();
 
-            if (names == null || !names.Any())
-            {
-                return NotFound();
-            }
-
             return Ok(names);
         }
 
         /// <summary>
-        /// Pobiera listę wszystkich róż różańcowych działających w obrębie wskazanej parafii,
-        /// wyświetlaną użytkownikowi podczas wyboru grupy, do której chce dołączyć.
+        /// Pobiera listę róż różańcowych, w których zgłoszenie wskazanego użytkownika oczekuje jeszcze na akceptację zelatora (<c>isAuthorized == false</c>).
+        /// Dostęp mają wyłącznie sam właściciel konta oraz administratorzy (role 0 i 1).
+        /// </summary>
+        /// <param name="userId">Identyfikator użytkownika, którego oczekujące zgłoszenia mają zostać odczytane.</param>
+        /// <returns>Lista oczekujących róż użytkownika z polami <c>Id</c> i <c>Name</c> (200) lub kod 401/403 przy braku uprawnień.</returns>
+        [HttpGet("user/{userId}/pending-rosaries")]
+        public async Task<ActionResult<IEnumerable<object>>> GetUserPendingRosaries(int userId)
+        {
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int actorId))
+            {
+                return Unauthorized();
+            }
+
+            if (userId != actorId && !User.IsInRole("0") && !User.IsInRole("1"))
+            {
+                return Forbid();
+            }
+
+            var pending = await _context.UsersRosary
+                .Include(ur => ur.Rosary)
+                .Where(ur => ur.UserId == userId && !ur.isAuthorized)
+                .Select(ur => new
+                {
+                    Id = ur.RosaryId,
+                    Name = ur.Rosary.Name
+                })
+                .ToListAsync();
+
+            return Ok(pending);
+        }
+
+        /// <summary>
+        /// Pobiera listę wszystkich róż różańcowych działających w obrębie wskazanej parafii wraz z liczbą zatwierdzonych członków,
+        /// informacją o osiągnięciu limitu 20 osób oraz statusem przynależności lub oczekiwania zalogowanego użytkownika.
         /// </summary>
         /// <param name="parishId">Identyfikator wybranej parafii w tabeli <c>Parishes</c>.</param>
-        /// <returns>Kolekcja róż należących do danej parafii wraz z ich identyfikatorami i nazwami (200).</returns>
+        /// <returns>Kolekcja róż należących do danej parafii z polami <c>Id</c>, <c>Name</c>, <c>MemberCount</c>, <c>IsFull</c>, <c>IsPending</c> i <c>IsMember</c> (200).</returns>
         [HttpGet("available-rosaries/{parishId}")]
         public async Task<IActionResult> GetAvailableRosaries(int parishId)
         {
-            var result = await _context.Rosary
+            int? actorId = int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int parsedActorId)
+                ? parsedActorId
+                : null;
+
+            var rawRosaries = await _context.Rosary
                 .Where(r => r.ParishValue == parishId)
                 .Select(r => new
                 {
-                    Id = r.Id,
-                    Name = r.Name
+                    r.Id,
+                    r.Name,
+                    MemberCount = _context.UsersRosary.Count(ur => ur.RosaryId == r.Id && ur.isAuthorized && ur.User.Role >= 2)
+                        + _context.ExternalMembers.Count(em => em.RosaryId == r.Id),
+                    IsPending = actorId.HasValue && _context.UsersRosary.Any(ur => ur.RosaryId == r.Id && ur.UserId == actorId.Value && !ur.isAuthorized),
+                    IsMember = actorId.HasValue && _context.UsersRosary.Any(ur => ur.RosaryId == r.Id && ur.UserId == actorId.Value && ur.isAuthorized)
                 })
                 .ToListAsync();
+
+            var result = rawRosaries
+                .Select(r => new
+                {
+                    r.Id,
+                    r.Name,
+                    r.MemberCount,
+                    IsFull = r.MemberCount >= MaxRosaryMembers,
+                    r.IsPending,
+                    r.IsMember
+                })
+                .ToList();
 
             return Ok(result);
         }
@@ -110,13 +158,14 @@ namespace WebAPI
         }
 
         /// <summary>
-        /// Rejestruje zgłoszenie chęci dołączenia zalogowanego użytkownika do wybranej róży różańcowej.
+        /// Rejestruje zgłoszenie chęci dołączenia zalogowanego użytkownika do wybranej róży różańcowej,
+        /// weryfikując brak duplikatu, wolne miejsca (limit 20 członków) oraz zapisując wybraną parafię w profilu użytkownika.
         /// Nowe powiązanie w tabeli <c>UsersRosary</c> oczekuje na zatwierdzenie przez zelatora lub administratora.
         /// </summary>
         /// <param name="request">Obiekt żądania zawierający identyfikator użytkownika (<c>UserId</c>) oraz identyfikator wybranej róży (<c>RosaryId</c>).</param>
-        /// <returns>Komunikat potwierdzający zapis zgłoszenia (200), kod 400 przy duplikacie, 403 dla cudzego ID lub 404, gdy róża nie istnieje.</returns>
+        /// <returns>Komunikat potwierdzający zapis zgłoszenia (200), kod 400 przy duplikacie lub braku wolnych miejsc, 401/403 przy braku uprawnień lub 404, gdy róża nie istnieje.</returns>
         [HttpPost("JoinRosary")]
-        public async Task<ActionResult<IEnumerable<bool>>> JoinRosary([FromBody] RosaryJoinRequest request)
+        public async Task<IActionResult> JoinRosary([FromBody] RosaryJoinRequest request)
         {
             if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int userId))
             {
@@ -128,25 +177,49 @@ namespace WebAPI
                 return Forbid();
             }
 
-            if (!await _context.Rosary.AnyAsync(r => r.Id == request.RosaryId))
+            var rosary = await _context.Rosary.FirstOrDefaultAsync(r => r.Id == request.RosaryId);
+            if (rosary == null)
             {
                 return NotFound("Nie znaleziono róży.");
             }
 
-            if (await _context.UsersRosary.AnyAsync(u => u.RosaryId == request.RosaryId && u.UserId == userId))
+            var existingMembership = await _context.UsersRosary
+                .FirstOrDefaultAsync(u => u.RosaryId == request.RosaryId && u.UserId == userId);
+            if (existingMembership != null)
             {
-                return BadRequest("użytkownik już został wpisany do tej róży");
+                return BadRequest(existingMembership.isAuthorized
+                    ? "Należysz już do tej róży."
+                    : "Twoja prośba o dołączenie do tej róży już oczekuje na zatwierdzenie przez Zelatora.");
+            }
+
+            int authorizedMembersCount = await _context.UsersRosary
+                .CountAsync(ur => ur.RosaryId == request.RosaryId && ur.isAuthorized && ur.User.Role >= 2);
+            int externalMembersCount = await _context.ExternalMembers
+                .CountAsync(em => em.RosaryId == request.RosaryId);
+
+            if (authorizedMembersCount + externalMembersCount >= MaxRosaryMembers)
+            {
+                return BadRequest($"Ta róża ma już komplet {MaxRosaryMembers} członków.");
+            }
+
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == userId);
+            if (user == null)
+            {
+                return Unauthorized();
             }
 
             var newRosaryConn = new UsersRosary
             {
                 UserId = userId,
-                RosaryId = request.RosaryId
+                RosaryId = request.RosaryId,
+                isAuthorized = false
             };
 
+            user.Parish = rosary.ParishValue;
             _context.UsersRosary.Add(newRosaryConn);
             await _context.SaveChangesAsync();
-            return Ok(new { message = "Dodano użytkownika do róży" });
+
+            return Ok(new { message = "Wysłano prośbę o dołączenie do róży." });
         }
 
         /// <summary>
