@@ -1,31 +1,309 @@
-﻿using BCrypt.Net;
-using Microsoft.AspNetCore.Authorization;
+﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.IdentityModel.Tokens;
 using MySqlConnector;
 using System.Data;
-using System.IdentityModel.Tokens.Jwt;
-using System.Reflection;
-using System.Security.Claims;
-using System.Text;
 using WebAPI.Data;
 using WebAPI.Models;
+
 namespace WebAPI
 {
-    [ApiController] 
+    /// <summary>
+    /// Kontroler udostępniający treści rozważań różańcowych na poszczególne dni cyklu,
+    /// nagrania lektorskie w formacie MP3 oraz rejestrację odmówionej modlitwy.
+    /// </summary>
+    [ApiController]
     [Route("api/[controller]")]
-    public class MeditationsController:ControllerBase
+    public class MeditationsController : ControllerBase
     {
-         private readonly ApplicationDbContext _context;
+        private static readonly Dictionary<string, string> MysteryAudioFolders = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Zwiastowanie Najświętszej Maryi Pannie"] = "01_Zwiastowanie",
+            ["Nawiedzenie św. Elżbiety"] = "02_Nawiedzenie",
+            ["Narodzenie Pana Jezusa"] = "03_Narodzenie",
+            ["Ofiarowanie Pana Jezusa w świątyni"] = "04_Ofiarowanie",
+            ["Odnalezienie Pana Jezusa w świątyni"] = "05_Odnalezienie",
+            ["Chrzest Pana Jezusa w Jordanie"] = "06_Chrzest_w_Jordanie",
+            ["Objawienie się Pana Jezusa w Kanie Galilejskiej"] = "07_Kana_Galilejska",
+            ["Głoszenie Królestwa Bożego i wzywanie do nawrócenia"] = "08_Gloszenie_Krolestwa",
+            ["Przemienienie na górze Tabor"] = "09_Przemienienie_Tabor",
+            ["Ustanowienie Eucharystii"] = "10_Ustanowienie_Eucharystii",
+            ["Modlitwa Pana Jezusa w Ogrójcu"] = "11_Modlitwa_w_Ogrojcu",
+            ["Biczowanie Pana Jezusa"] = "12_Biczowanie",
+            ["Cierniem ukoronowanie Pana Jezusa"] = "13_Cierniem_ukoronowanie",
+            ["Dźwiganie krzyża na Kalwarię"] = "14_Droga_krzyzowa",
+            ["Ukrzyżowanie i śmierć Pana Jezusa"] = "15_Ukrzyzowanie",
+            ["Zmartwychwstanie Pana Jezusa"] = "16_Zmartwychwstanie",
+            ["Wniebowstąpienie Pana Jezusa"] = "17_Wniebowstapienie",
+            ["Zesłanie Ducha Świętego"] = "18_Zeslanie_Ducha_Swietego",
+            ["Wniebowzięcie Najświętszej Maryi Panny"] = "19_Wniebowziecie",
+            ["Ukoronowanie Najświętszej Maryi Panny na Królową Nieba i Ziemi"] = "20_Ukoronowanie"
+        };
+
+        private const long MinAudioFileBytes = 1024;
+        private const long MaxAudioFileBytes = 52_428_800; // 50 MB
+
+        private readonly ApplicationDbContext _context;
         private readonly IConfiguration _configuration;
         private readonly string _connectionString;
-        public MeditationsController(ApplicationDbContext context, IConfiguration configuration)
+        private readonly ILogger<MeditationsController> _logger;
+        private readonly IWebHostEnvironment _env;
+
+        /// <summary>
+        /// Inicjalizuje nową instancję kontrolera <see cref="MeditationsController"/>.
+        /// </summary>
+        /// <param name="context">Kontekst bazy danych Entity Framework Core udostępniający tabelę rozważań.</param>
+        /// <param name="configuration">Konfiguracja aplikacji (m.in. ścieżka katalogu audio <c>AudioStorage:RootPath</c> i parametry połączenia MySQL).</param>
+        /// <param name="logger">Rejestrator zdarzeń i błędów kontrolera.</param>
+        /// <param name="env">Środowisko uruchomieniowe hosta wykorzystywane do wyznaczenia ścieżki głównej plików audio.</param>
+        public MeditationsController(
+            ApplicationDbContext context,
+            IConfiguration configuration,
+            ILogger<MeditationsController> logger,
+            IWebHostEnvironment env)
         {
             _context = context;
             _configuration = configuration;
-            _connectionString = _configuration.GetConnectionString("DefaultConnection");
+            _connectionString = _configuration.GetConnectionString("DefaultConnection")!;
+            _logger = logger;
+            _env = env;
         }
+
+        /// <summary>
+        /// Wyznacza bezwzględną ścieżkę bazową katalogu nagrań audio na podstawie klucza konfiguracji <c>AudioStorage:RootPath</c>
+        /// (lub domyślnego podkatalogu <c>audio</c> w <see cref="IHostEnvironment.ContentRootPath"/>).
+        /// </summary>
+        /// <returns>Bezwzględna ścieżka do katalogu głównego przechowującego podfoldery tajemnic różańcowych.</returns>
+        private string ResolveAudioRoot()
+        {
+            string configuredRoot = _configuration["AudioStorage:RootPath"] ?? "audio";
+            return Path.IsPathRooted(configuredRoot)
+                ? configuredRoot
+                : Path.Combine(_env.ContentRootPath, configuredRoot);
+        }
+
+        /// <summary>
+        /// Weryfikuje, czy początek strumienia przesyłanego pliku posiada poprawny nagłówek pliku MP3
+        /// (znacznik metadanych <c>ID3</c> albo synchronizację ramki MPEG <c>0xFF 0xE0..0xFF</c>).
+        /// </summary>
+        /// <param name="stream">Otwarty strumień wejściowy przesłanego pliku audio.</param>
+        /// <returns><c>true</c>, gdy nagłówek odpowiada plikowi MP3; w przeciwnym razie <c>false</c>.</returns>
+        private static async Task<bool> HasValidMp3HeaderAsync(Stream stream)
+        {
+            byte[] header = new byte[3];
+            int bytesRead = await stream.ReadAsync(header.AsMemory(0, 3));
+            if (stream.CanSeek)
+            {
+                stream.Position = 0;
+            }
+
+            if (bytesRead < 2)
+            {
+                return false;
+            }
+
+            bool hasId3Tag = bytesRead >= 3 && header[0] == 0x49 && header[1] == 0x44 && header[2] == 0x33;
+            bool hasMpegFrameSync = header[0] == 0xFF && (header[1] & 0xE0) == 0xE0;
+            return hasId3Tag || hasMpegFrameSync;
+        }
+
+        /// <summary>
+        /// Strumieniuje bezpośrednio z dysku plik nagrania MP3 dla wskazanej tajemnicy różańcowej oraz numeru dnia.
+        /// Obsługuje żądania zakresowe HTTP (<c>Range</c>) umożliwiające przewijanie audio oraz nagłówki pamięci podręcznej.
+        /// </summary>
+        /// <param name="date">Numer dnia rozważania: <c>0</c> dla wprowadzenia, <c>1–30</c> dla dni miesiąca, <c>31</c> dla dodatku.</param>
+        /// <param name="title">Pełna nazwa tajemnicy różańcowej zgodna z białą listą <see cref="MysteryAudioFolders"/>.</param>
+        /// <returns>Strumień pliku <c>audio/mpeg</c> (200/206), kod 400 dla błędnych parametrów lub 404, gdy brak tajemnicy bądź pliku MP3.</returns>
+        [AllowAnonymous]
+        [HttpGet("audio")]
+        public IActionResult GetMeditationAudio([FromQuery] int date, [FromQuery] string title)
+        {
+            if (date < 0 || date > 31 || string.IsNullOrWhiteSpace(title))
+            {
+                return BadRequest("Nieprawidłowy dzień lub tytuł tajemnicy.");
+            }
+
+            if (!MysteryAudioFolders.TryGetValue(title.Trim(), out string? folderName))
+            {
+                return NotFound("Nieznana tajemnica różańcowa.");
+            }
+
+            string filePath = Path.Combine(ResolveAudioRoot(), folderName, $"dzien_{date:D2}.mp3");
+            if (!System.IO.File.Exists(filePath))
+            {
+                return NotFound("Brak nagrania audio dla wybranego dnia.");
+            }
+
+            Response.Headers.CacheControl = "public, max-age=2592000";
+            return PhysicalFile(filePath, "audio/mpeg", enableRangeProcessing: true);
+        }
+
+        /// <summary>
+        /// Zwraca zestawienie dostępności plików MP3 dla wszystkich 32 dni (0–31) wskazanej tajemnicy różańcowej na serwerze.
+        /// Wykorzystywane przez panel administracyjny do podglądu obecnych nagrań, ich rozmiaru oraz daty ostatniej aktualizacji.
+        /// </summary>
+        /// <param name="title">Pełna nazwa tajemnicy różańcowej zgodna z białą listą <see cref="MysteryAudioFolders"/>.</param>
+        /// <returns>Raport zawierający liczbę wgranych plików oraz szczegółowy status dla każdego dnia 0–31 (200) lub kod 400/404 przy błędnym tytule.</returns>
+        [Authorize(Roles = "0")]
+        [HttpGet("audio/status")]
+        public IActionResult GetMysteryAudioStatus([FromQuery] string title)
+        {
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                return BadRequest("Tytuł tajemnicy jest wymagany.");
+            }
+
+            if (!MysteryAudioFolders.TryGetValue(title.Trim(), out string? folderName))
+            {
+                return NotFound("Nieznana tajemnica różańcowa.");
+            }
+
+            string mysteryDir = Path.Combine(ResolveAudioRoot(), folderName);
+            var days = new List<object>(32);
+            int uploadedCount = 0;
+
+            for (int day = 0; day <= 31; day++)
+            {
+                string fileName = $"dzien_{day:D2}.mp3";
+                string filePath = Path.Combine(mysteryDir, fileName);
+                bool exists = System.IO.File.Exists(filePath);
+                long sizeBytes = 0;
+                DateTime? lastModifiedUtc = null;
+
+                if (exists)
+                {
+                    var info = new FileInfo(filePath);
+                    sizeBytes = info.Length;
+                    lastModifiedUtc = info.LastWriteTimeUtc;
+                    uploadedCount++;
+                }
+
+                days.Add(new
+                {
+                    Day = day,
+                    FileName = fileName,
+                    Exists = exists,
+                    SizeBytes = sizeBytes,
+                    LastModifiedUtc = lastModifiedUtc
+                });
+            }
+
+            return Ok(new
+            {
+                Title = title.Trim(),
+                FolderName = folderName,
+                UploadedCount = uploadedCount,
+                TotalCount = 32,
+                Days = days
+            });
+        }
+
+        /// <summary>
+        /// Przyjmuje i atomowo zapisuje na serwerze nowe nagranie audio MP3 dla wybranej tajemnicy różańcowej oraz numeru dnia (0–31).
+        /// Weryfikuje rolę administratora, poprawność nazwy tajemnicy, rozszerzenie oraz nagłówek binarny pliku MP3, a następnie podmienia docelowy plik <c>dzien_XX.mp3</c>.
+        /// </summary>
+        /// <param name="title">Pełna nazwa tajemnicy różańcowej zgodna z białą listą <see cref="MysteryAudioFolders"/>.</param>
+        /// <param name="date">Numer dnia rozważania: <c>0</c> dla wprowadzenia, <c>1–30</c> dla dni miesiąca, <c>31</c> dla dodatku.</param>
+        /// <param name="file">Przesyłany plik nagrania w formacie MP3 (maksymalnie 50 MB).</param>
+        /// <returns>Podsumowanie zapisanego pliku (200), kod 400 przy niepoprawnych danych/formacie, 404 dla nieznanej tajemnicy lub 500 w razie błędu zapisu na dysku.</returns>
+        [Authorize(Roles = "0")]
+        [HttpPost("audio/upload")]
+        [RequestSizeLimit(MaxAudioFileBytes)]
+        [RequestFormLimits(MultipartBodyLengthLimit = MaxAudioFileBytes)]
+        public async Task<IActionResult> UploadMeditationAudio(
+            [FromForm] string title,
+            [FromForm] int date,
+            IFormFile? file)
+        {
+            if (date < 0 || date > 31 || string.IsNullOrWhiteSpace(title))
+            {
+                return BadRequest("Nieprawidłowy numer dnia (dozwolone 0–31) lub tytuł tajemnicy.");
+            }
+
+            if (!MysteryAudioFolders.TryGetValue(title.Trim(), out string? folderName))
+            {
+                return NotFound("Nieznana tajemnica różańcowa.");
+            }
+
+            if (file == null || file.Length == 0)
+            {
+                return BadRequest("Nie przesłano pliku audio.");
+            }
+
+            if (file.Length < MinAudioFileBytes || file.Length > MaxAudioFileBytes)
+            {
+                return BadRequest("Rozmiar pliku audio musi mieścić się w przedziale od 1 KB do 50 MB.");
+            }
+
+            string extension = Path.GetExtension(file.FileName);
+            if (!string.Equals(extension, ".mp3", StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Obsługiwane są wyłącznie pliki w formacie .mp3.");
+            }
+
+            string mysteryDir = Path.Combine(ResolveAudioRoot(), folderName);
+            string fileName = $"dzien_{date:D2}.mp3";
+            string targetPath = Path.Combine(mysteryDir, fileName);
+            string tempPath = Path.Combine(mysteryDir, $".{fileName}.{Guid.NewGuid():N}.tmp");
+
+            try
+            {
+                await using var inputStream = file.OpenReadStream();
+                if (!await HasValidMp3HeaderAsync(inputStream))
+                {
+                    return BadRequest("Przesłany plik nie posiada poprawnego nagłówka MP3.");
+                }
+
+                Directory.CreateDirectory(mysteryDir);
+                await using (var outputStream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    await inputStream.CopyToAsync(outputStream, HttpContext.RequestAborted);
+                }
+
+                System.IO.File.Move(tempPath, targetPath, overwrite: true);
+                var savedInfo = new FileInfo(targetPath);
+
+                _logger.LogInformation(
+                    "Administrator wgrał nagranie audio {Folder}/{FileName} ({Size} B).",
+                    folderName,
+                    fileName,
+                    savedInfo.Length);
+
+                return Ok(new
+                {
+                    message = "Plik audio został pomyślnie zapisany na serwerze.",
+                    title = title.Trim(),
+                    date,
+                    fileName,
+                    sizeBytes = savedInfo.Length,
+                    lastModifiedUtc = savedInfo.LastWriteTimeUtc
+                });
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    if (System.IO.File.Exists(tempPath))
+                    {
+                        System.IO.File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                }
+
+                _logger.LogError(ex, "Nie udało się zapisać pliku audio {Folder}/{FileName}.", folderName, fileName);
+                return Problem(title: "Nie udało się zapisać pliku audio na serwerze.", statusCode: 500);
+            }
+        }
+
+        /// <summary>
+        /// Wyszukuje w bazie danych treść rozważań dla podanej tajemnicy różańcowej.
+        /// Gdy podano parametr <paramref name="date"/>, zwraca pojedynczy dzień; gdy parametr pominięto, zwraca wszystkie 32 wpisy (do trybu offline).
+        /// </summary>
+        /// <param name="date">Opcjonalny numer dnia (<c>0–31</c>). Pominięcie parametru powoduje pobranie pełnego zestawu dni dla danej tajemnicy.</param>
+        /// <param name="title">Pełny tytuł tajemnicy różańcowej wyszukiwany bez rozróżniania wielkości liter.</param>
+        /// <returns>Lista obiektów zawierających dzień, treść HTML oraz opcjonalny link (200), kod 400 bez tytułu lub 404, gdy brak wpisu.</returns>
         [AllowAnonymous]
         [HttpGet("search")]
         public async Task<IActionResult> GetMeditationByDateAndTitle([FromQuery] int? date, [FromQuery] string title)
@@ -34,25 +312,34 @@ namespace WebAPI
             {
                 return BadRequest("Tytuł (tajemnica) jest wymagany.");
             }
+
             var query = _context.Meditations
-        .Where(m => m.Title.ToLower() == title.ToLower());
-          
+                .Where(m => m.Title.ToLower() == title.ToLower());
+
             if (date.HasValue)
             {
                 var meditation = await query
-                    .Select(m => new {
-                        m.Date, 
+                    .Select(m => new
+                    {
+                        m.Date,
                         m.Content,
                         m.Link
-                    }).Where(m=>m.Date==date)
+                    })
+                    .Where(m => m.Date == date)
                     .FirstOrDefaultAsync();
 
-                if (meditation == null) return NotFound("Brak rozważania na wybrany dzień.");
+                if (meditation == null)
+                {
+                    return NotFound("Brak rozważania na wybrany dzień.");
+                }
+
                 return Ok(new List<object> { meditation });
             }
+
             var allMeditations = await query
                 .OrderBy(m => m.Date)
-                .Select(m => new {
+                .Select(m => new
+                {
                     m.Date,
                     m.Content,
                     m.Link
@@ -61,6 +348,13 @@ namespace WebAPI
 
             return Ok(allMeditations);
         }
+
+        /// <summary>
+        /// Zapisuje fakt odmówienia modlitwy w danym dniu przez użytkownika,
+        /// wywołując procedurę składowaną <c>RecordPrayer</c> w bazie danych MySQL.
+        /// </summary>
+        /// <param name="request">Obiekt zawierający identyfikator użytkownika (<c>UserId</c>) oraz datę ukończenia modlitwy (<c>Date</c>).</param>
+        /// <returns>Komunikat potwierdzający rejestrację modlitwy (200), kod 400 dla nieprawidłowych danych lub 500 w razie błędu bazy.</returns>
         [AllowAnonymous]
         [HttpPost("RecordPrayer")]
         public async Task<IActionResult> RecordPrayer([FromBody] Record request)
@@ -79,7 +373,6 @@ namespace WebAPI
                     using (var command = new MySqlCommand("RecordPrayer", connection))
                     {
                         command.CommandType = CommandType.StoredProcedure;
-
                         command.Parameters.AddWithValue("p_UserId", request.UserId);
                         command.Parameters.AddWithValue("p_Date", request.Date.Date);
 
@@ -91,7 +384,8 @@ namespace WebAPI
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { message = "Błąd bazy danych.", details = ex.Message });
+                _logger.LogError(ex, "Nie udało się zapisać modlitwy.");
+                return Problem(title: "Nie udało się zapisać modlitwy.", statusCode: 500);
             }
         }
     }

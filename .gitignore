@@ -361,3 +361,18 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Meditation MP3 audio files (deployed separately on server)
+WebAPI/audio/
+audio/
+
+# Local / production secrets and deployment archives
+appsettings.Production.json
+WebAPI/appsettings.Production.json
+appsettings.*.local.json
+WebAPI/appsettings.*.local.json
+.env
+*.zip
+*.key
+*.pem
+*.crt

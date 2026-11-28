@@ -2,7 +2,7 @@
 {
     public class ParishAddRequest
     {
-       public  string Name { get; set; }
+        public string Name { get; set; }
         public int ZelatorsId { get; set; }
     }
 }
