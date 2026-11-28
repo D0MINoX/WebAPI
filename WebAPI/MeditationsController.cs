@@ -1,21 +1,20 @@
-﻿using BCrypt.Net;
-using Microsoft.AspNetCore.Authorization;
+﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.IdentityModel.Tokens;
 using MySqlConnector;
 using System.Data;
-using System.IdentityModel.Tokens.Jwt;
-using System.Reflection;
-using System.Security.Claims;
-using System.Text;
 using WebAPI.Data;
 using WebAPI.Models;
+
 namespace WebAPI
 {
-    [ApiController] 
+    /// <summary>
+    /// Kontroler udostępniający treści rozważań różańcowych na poszczególne dni cyklu,
+    /// nagrania lektorskie w formacie MP3 oraz rejestrację odmówionej modlitwy.
+    /// </summary>
+    [ApiController]
     [Route("api/[controller]")]
-    public class MeditationsController:ControllerBase
+    public class MeditationsController : ControllerBase
     {
         private static readonly Dictionary<string, string> MysteryAudioFolders = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -41,20 +40,39 @@ namespace WebAPI
             ["Ukoronowanie Najświętszej Maryi Panny na Królową Nieba i Ziemi"] = "20_Ukoronowanie"
         };
 
-         private readonly ApplicationDbContext _context;
+        private readonly ApplicationDbContext _context;
         private readonly IConfiguration _configuration;
         private readonly string _connectionString;
         private readonly ILogger<MeditationsController> _logger;
         private readonly IWebHostEnvironment _env;
-        public MeditationsController(ApplicationDbContext context, IConfiguration configuration, ILogger<MeditationsController> logger, IWebHostEnvironment env)
+
+        /// <summary>
+        /// Inicjalizuje nową instancję kontrolera <see cref="MeditationsController"/>.
+        /// </summary>
+        /// <param name="context">Kontekst bazy danych Entity Framework Core udostępniający tabelę rozważań.</param>
+        /// <param name="configuration">Konfiguracja aplikacji (m.in. ścieżka katalogu audio <c>AudioStorage:RootPath</c> i parametry połączenia MySQL).</param>
+        /// <param name="logger">Rejestrator zdarzeń i błędów kontrolera.</param>
+        /// <param name="env">Środowisko uruchomieniowe hosta wykorzystywane do wyznaczenia ścieżki głównej plików audio.</param>
+        public MeditationsController(
+            ApplicationDbContext context,
+            IConfiguration configuration,
+            ILogger<MeditationsController> logger,
+            IWebHostEnvironment env)
         {
             _context = context;
             _configuration = configuration;
-            _connectionString = _configuration.GetConnectionString("DefaultConnection");
+            _connectionString = _configuration.GetConnectionString("DefaultConnection")!;
             _logger = logger;
             _env = env;
         }
 
+        /// <summary>
+        /// Strumieniuje bezpośrednio z dysku plik nagrania MP3 dla wskazanej tajemnicy różańcowej oraz numeru dnia.
+        /// Obsługuje żądania zakresowe HTTP (<c>Range</c>) umożliwiające przewijanie audio oraz nagłówki pamięci podręcznej.
+        /// </summary>
+        /// <param name="date">Numer dnia rozważania: <c>0</c> dla wprowadzenia, <c>1–30</c> dla dni miesiąca, <c>31</c> dla dodatku.</param>
+        /// <param name="title">Pełna nazwa tajemnicy różańcowej zgodna z białą listą <see cref="MysteryAudioFolders"/>.</param>
+        /// <returns>Strumień pliku <c>audio/mpeg</c> (200/206), kod 400 dla błędnych parametrów lub 404, gdy brak tajemnicy bądź pliku MP3.</returns>
         [AllowAnonymous]
         [HttpGet("audio")]
         public IActionResult GetMeditationAudio([FromQuery] int date, [FromQuery] string title)
@@ -83,6 +101,14 @@ namespace WebAPI
             Response.Headers.CacheControl = "public, max-age=2592000";
             return PhysicalFile(filePath, "audio/mpeg", enableRangeProcessing: true);
         }
+
+        /// <summary>
+        /// Wyszukuje w bazie danych treść rozważań dla podanej tajemnicy różańcowej.
+        /// Gdy podano parametr <paramref name="date"/>, zwraca pojedynczy dzień; gdy parametr pominięto, zwraca wszystkie 32 wpisy (do trybu offline).
+        /// </summary>
+        /// <param name="date">Opcjonalny numer dnia (<c>0–31</c>). Pominięcie parametru powoduje pobranie pełnego zestawu dni dla danej tajemnicy.</param>
+        /// <param name="title">Pełny tytuł tajemnicy różańcowej wyszukiwany bez rozróżniania wielkości liter.</param>
+        /// <returns>Lista obiektów zawierających dzień, treść HTML oraz opcjonalny link (200), kod 400 bez tytułu lub 404, gdy brak wpisu.</returns>
         [AllowAnonymous]
         [HttpGet("search")]
         public async Task<IActionResult> GetMeditationByDateAndTitle([FromQuery] int? date, [FromQuery] string title)
@@ -91,25 +117,34 @@ namespace WebAPI
             {
                 return BadRequest("Tytuł (tajemnica) jest wymagany.");
             }
+
             var query = _context.Meditations
-        .Where(m => m.Title.ToLower() == title.ToLower());
-          
+                .Where(m => m.Title.ToLower() == title.ToLower());
+
             if (date.HasValue)
             {
                 var meditation = await query
-                    .Select(m => new {
-                        m.Date, 
+                    .Select(m => new
+                    {
+                        m.Date,
                         m.Content,
                         m.Link
-                    }).Where(m=>m.Date==date)
+                    })
+                    .Where(m => m.Date == date)
                     .FirstOrDefaultAsync();
 
-                if (meditation == null) return NotFound("Brak rozważania na wybrany dzień.");
+                if (meditation == null)
+                {
+                    return NotFound("Brak rozważania na wybrany dzień.");
+                }
+
                 return Ok(new List<object> { meditation });
             }
+
             var allMeditations = await query
                 .OrderBy(m => m.Date)
-                .Select(m => new {
+                .Select(m => new
+                {
                     m.Date,
                     m.Content,
                     m.Link
@@ -118,6 +153,13 @@ namespace WebAPI
 
             return Ok(allMeditations);
         }
+
+        /// <summary>
+        /// Zapisuje fakt odmówienia modlitwy w danym dniu przez użytkownika,
+        /// wywołując procedurę składowaną <c>RecordPrayer</c> w bazie danych MySQL.
+        /// </summary>
+        /// <param name="request">Obiekt zawierający identyfikator użytkownika (<c>UserId</c>) oraz datę ukończenia modlitwy (<c>Date</c>).</param>
+        /// <returns>Komunikat potwierdzający rejestrację modlitwy (200), kod 400 dla nieprawidłowych danych lub 500 w razie błędu bazy.</returns>
         [AllowAnonymous]
         [HttpPost("RecordPrayer")]
         public async Task<IActionResult> RecordPrayer([FromBody] Record request)
@@ -136,7 +178,6 @@ namespace WebAPI
                     using (var command = new MySqlCommand("RecordPrayer", connection))
                     {
                         command.CommandType = CommandType.StoredProcedure;
-
                         command.Parameters.AddWithValue("p_UserId", request.UserId);
                         command.Parameters.AddWithValue("p_Date", request.Date.Date);
 

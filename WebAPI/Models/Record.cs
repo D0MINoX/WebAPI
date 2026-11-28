@@ -3,6 +3,6 @@
     public class Record
     {
         public int UserId { get; set; }
-        public DateTime Date{ get; set; }
+        public DateTime Date { get; set; }
     }
 }

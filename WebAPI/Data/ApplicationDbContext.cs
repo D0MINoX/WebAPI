@@ -3,14 +3,22 @@ using WebAPI.Models;
 
 namespace WebAPI.Data
 {
+    /// <summary>
+    /// Główny kontekst bazy danych Entity Framework Core dla systemu „Różańcowy Szlak”.
+    /// Udostępnia zbiory encji (<see cref="DbSet{TEntity}"/>) oraz definiuje relacje i reguły usuwania kaskadowego w MySQL.
+    /// </summary>
     public class ApplicationDbContext : DbContext
     {
+        /// <summary>
+        /// Inicjalizuje nową instancję kontekstu <see cref="ApplicationDbContext"/> z przekazanymi opcjami połączenia.
+        /// </summary>
+        /// <param name="options">Skonfigurowane opcje kontekstu EF Core (m.in. dostawca Pomelo MySQL i connection string).</param>
         public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options)
             : base(options)
         {
         }
 
-        public DbSet<User> Users { get; set; } 
+        public DbSet<User> Users { get; set; }
         public DbSet<Meditation> Meditations { get; set; }
         public DbSet<Rosary> Rosary { get; set; }
         public DbSet<UsersRosary> UsersRosary { get; set; }
@@ -19,22 +27,31 @@ namespace WebAPI.Data
         public DbSet<ExternalMember> ExternalMembers { get; set; }
         public DbSet<UserConsent> UserConsents { get; set; }
         public DbSet<ErrorReport> ErrorReports { get; set; }
+
+        /// <summary>
+        /// Konfiguruje mapowanie encji na tabele bazy danych MySQL, klucze obce w tabeli łączącej <c>UsersRosary</c>
+        /// oraz reguły kaskadowego usuwania powiązań i ochrony parafii przed przypadkowym usunięciem.
+        /// </summary>
+        /// <param name="modelBuilder">Kreator modelu EF Core służący do definiowania schematu encji i relacji.</param>
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             base.OnModelCreating(modelBuilder);
+
             modelBuilder.Entity<UserConsent>()
-             .ToTable("user_consents");
+                .ToTable("user_consents");
 
             modelBuilder.Entity<UsersRosary>()
                 .HasOne(ur => ur.User)
                 .WithMany(u => u.UserRosaries)
                 .HasForeignKey(ur => ur.UserId)
-                .OnDelete(DeleteBehavior.Cascade) ;
+                .OnDelete(DeleteBehavior.Cascade);
+
             modelBuilder.Entity<Rosary>()
                 .HasOne(r => r.Parish)
-                .WithMany() 
+                .WithMany()
                 .HasForeignKey(r => r.ParishValue)
                 .OnDelete(DeleteBehavior.Restrict);
+
             modelBuilder.Entity<UsersRosary>()
                 .HasOne(ur => ur.Rosary)
                 .WithMany(r => r.UsersRosary)
