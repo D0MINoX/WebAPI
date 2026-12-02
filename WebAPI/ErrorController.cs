@@ -1,6 +1,8 @@
 ﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using System.ComponentModel.DataAnnotations;
 using WebAPI.Data;
 using WebAPI.Models;
 
@@ -16,38 +18,42 @@ namespace WebAPI.Controllers
     public class ErrorController : ControllerBase
     {
         private readonly ApplicationDbContext _context;
-        private readonly IConfiguration _configuration;
 
         /// <summary>
         /// Inicjalizuje nową instancję kontrolera <see cref="ErrorController"/>.
         /// </summary>
         /// <param name="context">Kontekst bazy danych umożliwiający zapis i odczyt zgłoszeń w tabeli <c>ErrorReports</c>.</param>
-        /// <param name="configuration">Konfiguracja aplikacji ASP.NET Core.</param>
-        public ErrorController(ApplicationDbContext context, IConfiguration configuration)
+        public ErrorController(ApplicationDbContext context)
         {
             _context = context;
-            _configuration = configuration;
         }
 
         /// <summary>
-        /// Przyjmuje nowe zgłoszenie błędu od użytkownika (również niezalogowanego),
+        /// Przyjmuje nowe zgłoszenie błędu od użytkownika (również niezalogowanego) w postaci walidowanego DTO,
         /// nadaje mu początkowy status „Nowe” oraz znacznik czasu UTC i zapisuje je w bazie danych.
         /// </summary>
-        /// <param name="errorReport">Obiekt zgłoszenia zawierający treść opisu błędu oraz opcjonalny numer telefonu kontaktowego.</param>
+        /// <param name="request">Dane zgłoszenia obejmujące treść opisu błędu oraz opcjonalny numer telefonu kontaktowego.</param>
         /// <returns>Potwierdzenie przyjęcia zgłoszenia (200) lub kod 400, gdy opis błędu jest pusty.</returns>
         [AllowAnonymous]
+        [EnableRateLimiting("public_submit")]
         [HttpPost("submit")]
-        public async Task<IActionResult> SubmitError([FromBody] ErrorReport errorReport)
+        public async Task<IActionResult> SubmitError([FromBody] SubmitErrorRequest request)
         {
-            if (string.IsNullOrWhiteSpace(errorReport.ErrorMessage))
+            if (request == null || string.IsNullOrWhiteSpace(request.ErrorMessage))
             {
                 return BadRequest("Opis błędu jest wymagany.");
             }
 
-            errorReport.CreatedAt = DateTime.UtcNow;
-            errorReport.Status = "Nowe";
+            var entity = new ErrorReport
+            {
+                UserPhone = string.IsNullOrWhiteSpace(request.UserPhone) ? null : request.UserPhone.Trim(),
+                ErrorMessage = request.ErrorMessage.Trim(),
+                Status = "Nowe",
+                CreatedAt = DateTime.UtcNow,
+                UpdatedAt = null
+            };
 
-            await _context.ErrorReports.AddAsync(errorReport);
+            await _context.ErrorReports.AddAsync(entity);
             await _context.SaveChangesAsync();
 
             return Ok("Twoje zgłoszenie zostało przyjęte.");
@@ -132,6 +138,19 @@ namespace WebAPI.Controllers
             await _context.SaveChangesAsync();
 
             return Ok($"Status zgłoszenia o ID {id} został zaktualizowany do '{status}'.");
+        }
+
+        /// <summary>
+        /// Model DTO dla publicznego formularza zgłaszania błędów chroniący przed nadpisaniem pól encji (Mass Assignment).
+        /// </summary>
+        public sealed class SubmitErrorRequest
+        {
+            [MaxLength(32)]
+            public string? UserPhone { get; set; }
+
+            [Required]
+            [MaxLength(4000)]
+            public required string ErrorMessage { get; set; }
         }
     }
 }

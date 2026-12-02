@@ -51,14 +51,18 @@ namespace WebAPI
             var users = _context.Users.Where(user => user.Role > actorRole);
             if (actorRole == 1)
             {
-                return users;
+                var actorParishes = _context.Users
+                    .Where(u => u.Id == actorId && u.Parish != null)
+                    .Select(u => u.Parish);
+
+                return users.Where(u => u.Parish != null && actorParishes.Contains(u.Parish));
             }
 
             var ownRosaries = _context.UsersRosary
                 .Where(membership => membership.UserId == actorId && membership.isAuthorized)
                 .Select(membership => membership.RosaryId);
 
-            return users.Where(user => user.UserRosaries.Any(membership => ownRosaries.Contains(membership.RosaryId)));
+            return users.Where(user => user.UserRosaries.Any(membership => membership.isAuthorized && ownRosaries.Contains(membership.RosaryId)));
         }
 
         /// <summary>
@@ -111,16 +115,36 @@ namespace WebAPI
         }
 
         /// <summary>
-        /// Pobiera listę wszystkich użytkowników posiadających rolę zelatora róży (<c>Role == 2</c>),
-        /// wykorzystywaną m.in. podczas tworzenia nowej róży różańcowej i wyboru jej opiekuna.
+        /// Pobiera listę użytkowników posiadających rolę zelatora róży (<c>Role == 2</c>) w zakresie uprawnień wywołującego
+        /// (wszyscy zelatorzy dla administratora, zelatorzy własnej parafii lub bez przypisanej parafii dla moderatora parafialnego).
         /// </summary>
-        /// <returns>Kolekcja zelatorów zawierająca ich identyfikatory, imiona i nazwiska (200) lub kod 404, gdy brak zelatorów.</returns>
+        /// <returns>Kolekcja zelatorów zawierająca ich identyfikatory, imiona i nazwiska (200) lub kod 401/404.</returns>
         [Authorize(Roles = "0,1")]
         [HttpGet("zelatorsShow")]
         public async Task<IActionResult> ZelatorsShow()
         {
-            var names = await _context.Users
-                .Where(ur => ur.Role == 2)
+            if (!TryGetActor(out int actorRole, out int actorId))
+            {
+                return Unauthorized();
+            }
+
+            IQueryable<User> query = _context.Users.Where(ur => ur.Role == 2);
+            if (actorRole == 1)
+            {
+                int? actorParish = await _context.Users
+                    .Where(u => u.Id == actorId)
+                    .Select(u => u.Parish)
+                    .SingleOrDefaultAsync();
+
+                if (!actorParish.HasValue)
+                {
+                    return NotFound("API: nie znaleziono");
+                }
+
+                query = query.Where(u => u.Parish == actorParish.Value || u.Parish == null);
+            }
+
+            var names = await query
                 .Select(ur => new
                 {
                     UserId = ur.Id,
@@ -139,26 +163,43 @@ namespace WebAPI
 
         /// <summary>
         /// Zatwierdza oczekujące zgłoszenie użytkownika do wskazanej róży różańcowej,
-        /// ustawiając flagę <c>isAuthorized = true</c> w tabeli powiązań <c>UsersRosary</c>.
+        /// weryfikując limit 20 członków (zatwierdzeni użytkownicy z rolą >= 2 oraz zewnętrzni odbiorcy SMS)
+        /// i ustawiając flagę <c>isAuthorized = true</c> w tabeli powiązań <c>UsersRosary</c>.
         /// </summary>
         /// <param name="userId">Identyfikator weryfikowanego użytkownika.</param>
         /// <param name="rosaryId">Identyfikator róży różańcowej, do której użytkownik dołącza.</param>
-        /// <returns>Komunikat potwierdzający weryfikację (200), kod 403 przy braku uprawnień do róży lub 404, gdy brak wpisu.</returns>
+        /// <returns>Komunikat potwierdzający weryfikację (200), kod 400 przy osiągnięciu limitu 20 członków, 403 przy braku uprawnień lub 404, gdy brak wpisu.</returns>
         [Authorize(Roles = "0,1,2")]
         [HttpPut("{userId}/Authorization/{rosaryId}")]
         public async Task<IActionResult> UserAuthorization(int userId, int rosaryId)
         {
+            const int MaxRosaryMembers = 20;
+
             if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
             {
                 return Forbid();
             }
 
             var membership = await _context.UsersRosary
+                .Include(ur => ur.User)
                 .FirstOrDefaultAsync(ur => ur.UserId == userId && ur.RosaryId == rosaryId);
 
             if (membership == null)
             {
                 return NotFound("Nie znaleziono takiego powiązania.");
+            }
+
+            if (!membership.isAuthorized && (membership.User == null || membership.User.Role >= 2))
+            {
+                int authorizedMembersCount = await _context.UsersRosary
+                    .CountAsync(ur => ur.RosaryId == rosaryId && ur.isAuthorized && ur.User.Role >= 2);
+                int externalMembersCount = await _context.ExternalMembers
+                    .CountAsync(em => em.RosaryId == rosaryId);
+
+                if (authorizedMembersCount + externalMembersCount >= MaxRosaryMembers)
+                {
+                    return BadRequest($"Ta róża ma już komplet {MaxRosaryMembers} członków.");
+                }
             }
 
             membership.isAuthorized = true;
@@ -169,26 +210,37 @@ namespace WebAPI
 
         /// <summary>
         /// Usuwa członkostwo (lub oczekujące zgłoszenie) wybranego użytkownika ze wskazanej róży różańcowej.
-        /// Nie usuwa samego konta użytkownika z systemu.
+        /// Chroni wyższe oraz równe role przed usunięciem przez niższego rangą lidera i nie usuwa samego konta użytkownika z systemu.
         /// </summary>
         /// <param name="userId">Identyfikator użytkownika usuwanego z grupy różańcowej.</param>
         /// <param name="rosaryId">Identyfikator róży różańcowej.</param>
-        /// <returns>Komunikat o usunięciu powiązania (200), kod 403 przy braku dostępu lub 404, gdy powiązanie nie istnieje.</returns>
+        /// <returns>Komunikat o usunięciu powiązania (200), kod 401/403 przy braku dostępu lub 404, gdy powiązanie nie istnieje.</returns>
         [Authorize(Roles = "0,1,2")]
         [HttpDelete("delete-membership/{userId}/{rosaryId}")]
         public async Task<IActionResult> DeleteMembership(int userId, int rosaryId)
         {
+            if (!TryGetActor(out int actorRole, out int actorId))
+            {
+                return Unauthorized();
+            }
+
             if (!await RosaryAccess.CanAccessAsync(_context, User, rosaryId))
             {
                 return Forbid();
             }
 
             var membership = await _context.UsersRosary
+                .Include(ur => ur.User)
                 .FirstOrDefaultAsync(ur => ur.UserId == userId && ur.RosaryId == rosaryId);
 
             if (membership == null)
             {
                 return NotFound("Nie znaleziono takiego powiązania.");
+            }
+
+            if (actorRole > 0 && userId != actorId && membership.User != null && membership.User.Role <= actorRole)
+            {
+                return Forbid();
             }
 
             _context.UsersRosary.Remove(membership);
@@ -199,17 +251,56 @@ namespace WebAPI
 
         /// <summary>
         /// Tworzy nową różę różańcową przypisaną do wybranej parafii w ramach transakcji bazodanowej
-        /// oraz automatycznie dodaje do niej autoryzowane powiązania dla administratorów, głównych zelatorów i wskazanego zelatora.
+        /// (dla roli 1 wyłącznie w obrębie własnej parafii) oraz dodaje autoryzowane powiązania dla administratorów,
+        /// moderatorów parafialnych tej parafii i wskazanego zelatora (<c>Role == 2</c>).
         /// </summary>
         /// <param name="request">Obiekt żądania zawierający nazwę nowej róży, identyfikator parafii oraz identyfikator zelatora.</param>
-        /// <returns>Komunikat potwierdzający utworzenie róży (200) lub kod 400 w razie błędu zapisu.</returns>
+        /// <returns>Komunikat potwierdzający utworzenie róży (200), kod 400/403/404 przy błędnych danych lub 500 w razie błędu zapisu.</returns>
         [Authorize(Roles = "0,1")]
         [HttpPost("AddRosary")]
         public async Task<IActionResult> AddRosary([FromBody] RosaryAddRrquest request)
         {
+            if (!TryGetActor(out int actorRole, out int actorId))
+            {
+                return Unauthorized();
+            }
+
             if (string.IsNullOrWhiteSpace(request.Name))
             {
                 return BadRequest("Nazwa róży jest wymagana.");
+            }
+
+            if (actorRole == 1)
+            {
+                int? actorParish = await _context.Users
+                    .Where(u => u.Id == actorId)
+                    .Select(u => u.Parish)
+                    .SingleOrDefaultAsync();
+
+                if (!actorParish.HasValue || actorParish.Value != request.Parish)
+                {
+                    return Forbid();
+                }
+            }
+
+            if (!await _context.Parishes.AnyAsync(p => p.Id == request.Parish))
+            {
+                return NotFound("Nie znaleziono wskazanej parafii.");
+            }
+
+            User? assignedZelator = null;
+            if (request.ZelatorsId > 0)
+            {
+                assignedZelator = await _context.Users.FindAsync(request.ZelatorsId);
+                if (assignedZelator == null || assignedZelator.Role != 2)
+                {
+                    return BadRequest("Wskazany opiekun musi być istniejącym użytkownikiem z rolą Zelatora.");
+                }
+
+                if (actorRole == 1 && assignedZelator.Parish.HasValue && assignedZelator.Parish.Value != request.Parish)
+                {
+                    return Forbid();
+                }
             }
 
             using var transaction = await _context.Database.BeginTransactionAsync();
@@ -224,8 +315,15 @@ namespace WebAPI
                 _context.Rosary.Add(newRosary);
                 await _context.SaveChangesAsync();
 
+                if (assignedZelator != null && !assignedZelator.Parish.HasValue)
+                {
+                    assignedZelator.Parish = request.Parish;
+                }
+
                 var userIdsToAdd = await _context.Users
-                    .Where(u => u.Role == 0 || u.Role == 1 || u.Id == request.ZelatorsId)
+                    .Where(u => u.Role == 0
+                        || (u.Role == 1 && u.Parish == request.Parish)
+                        || (assignedZelator != null && u.Id == assignedZelator.Id))
                     .Select(u => u.Id)
                     .Distinct()
                     .ToListAsync();
@@ -246,26 +344,32 @@ namespace WebAPI
             catch (Exception ex)
             {
                 await transaction.RollbackAsync();
-                return BadRequest($"Błąd: {ex.Message}");
+                _logger.LogError(ex, "Błąd podczas tworzenia róży różańcowej.");
+                return Problem(title: "Nie udało się utworzyć róży.", statusCode: 500);
             }
         }
 
         /// <summary>
-        /// Aktualizuje treść HTML oraz opcjonalny link zewnętrzny (np. YouTube) dla istniejącego rozważania
+        /// Aktualizuje treść HTML dla istniejącego rozważania
         /// zidentyfikowanego na podstawie tytułu tajemnicy i numeru dnia miesiąca (dostępne wyłącznie dla administratora – rola 0).
         /// </summary>
-        /// <param name="request">Model <see cref="Meditation"/> zawierający tytuł tajemnicy, numer dnia, zaktualizowaną treść i link.</param>
+        /// <param name="request">Model DTO <see cref="ModifyMeditationRequest"/> zawierający tytuł tajemnicy, numer dnia oraz zaktualizowaną treść.</param>
         /// <returns>Komunikat potwierdzający zapis zmian (200) lub kod 404, gdy nie odnaleziono wskazanego rozważania.</returns>
         [Authorize(Roles = "0")]
         [HttpPut("ModifyMeditation")]
-        public async Task<IActionResult> ModifyMeditation([FromBody] Meditation request)
+        public async Task<IActionResult> ModifyMeditation([FromBody] ModifyMeditationRequest request)
         {
+            if (request == null || string.IsNullOrWhiteSpace(request.Title) || string.IsNullOrWhiteSpace(request.Content))
+            {
+                return BadRequest("Tytuł oraz treść rozważania są wymagane.");
+            }
+
             var meditation = await _context.Meditations
-                .FirstOrDefaultAsync(ur => ur.Title == request.Title && ur.Date == request.Date);
+                .FirstOrDefaultAsync(ur => ur.Title == request.Title.Trim() && ur.Date == request.Date);
 
             if (meditation == null)
             {
-                return NotFound("Błąd bazy danych");
+                return NotFound("Nie znaleziono wskazanego rozważania.");
             }
 
             meditation.Content = request.Content;
@@ -279,7 +383,7 @@ namespace WebAPI
         /// </summary>
         /// <param name="UserRole">Minimalna wartość liczbowa roli, od której filtrowani są zwracani użytkownicy.</param>
         /// <returns>Lista użytkowników z uprawnieniami (200), kod 401 przy błędnym tokenie lub 404, gdy lista jest pusta.</returns>
-        [Authorize(Roles = "0,1,2")]
+        [Authorize(Roles = "0,1")]
         [HttpGet("usersShow/{UserRole}")]
         public async Task<IActionResult> UsersPrivilagiesShow(int UserRole)
         {
@@ -338,11 +442,11 @@ namespace WebAPI
 
         /// <summary>
         /// Tworzy nową parafię w bazie danych i w jednej transakcji przypisuje jej identyfikator
-        /// do wskazanego głównego zelatora parafialnego.
+        /// do wskazanego głównego zelatora parafialnego (<c>Role == 1</c>). Operacja dostępna wyłącznie dla Administratora (rola 0).
         /// </summary>
         /// <param name="request">Dane nowej parafii obejmujące jej nazwę oraz identyfikator wybranego głównego zelatora.</param>
-        /// <returns>Komunikat o powodzeniu operacji (200), kod 404 przy nieistniejącym zelatorze lub 400 w razie błędu.</returns>
-        [Authorize(Roles = "0,1")]
+        /// <returns>Komunikat o powodzeniu operacji (200), kod 400/404 przy błędnych danych lub 500 w razie błędu.</returns>
+        [Authorize(Roles = "0")]
         [HttpPost("AddParish")]
         public async Task<IActionResult> AddParish([FromBody] ParishAddRequest request)
         {
@@ -354,6 +458,19 @@ namespace WebAPI
             using var transaction = await _context.Database.BeginTransactionAsync();
             try
             {
+                var zelator = await _context.Users.FindAsync(request.ZelatorsId);
+                if (zelator == null)
+                {
+                    await transaction.RollbackAsync();
+                    return NotFound("Nie znaleziono użytkownika o podanym Id Zelatora.");
+                }
+
+                if (zelator.Role != 1)
+                {
+                    await transaction.RollbackAsync();
+                    return BadRequest("Wskazany użytkownik nie posiada roli Głównego Zelatora (Moderatora parafialnego).");
+                }
+
                 var newParish = new Parish
                 {
                     Name = request.Name.Trim(),
@@ -361,13 +478,6 @@ namespace WebAPI
 
                 _context.Parishes.Add(newParish);
                 await _context.SaveChangesAsync();
-
-                var zelator = await _context.Users.FindAsync(request.ZelatorsId);
-                if (zelator == null)
-                {
-                    await transaction.RollbackAsync();
-                    return NotFound("Nie znaleziono użytkownika o podanym Id Zelatora.");
-                }
 
                 zelator.Parish = newParish.Id;
                 await _context.SaveChangesAsync();
@@ -378,17 +488,19 @@ namespace WebAPI
             catch (Exception ex)
             {
                 await transaction.RollbackAsync();
-                return BadRequest($"Błąd: {ex.Message}");
+                _logger.LogError(ex, "Błąd podczas tworzenia parafii.");
+                return Problem(title: "Nie udało się utworzyć parafii.", statusCode: 500);
             }
         }
 
         /// <summary>
-        /// Zmienia rolę systemową oraz uprawnienie do wysyłania wiadomości SMS dla wybranego użytkownika.
+        /// Zmienia rolę systemową oraz uprawnienie do wysyłania wiadomości SMS dla wybranego użytkownika (dostępne wyłącznie dla ról 0 i 1).
+        /// Moderator parafialny (rola 1) może nadawać wyłącznie role niższe od swojej (2 lub 3) w obrębie własnej parafii.
         /// Jednocześnie inkrementuje kolumnę <c>TokenVersion</c>, co natychmiast unieważnia stare tokeny JWT tego użytkownika.
         /// </summary>
-        /// <param name="request">Obiekt zawierający identyfikator edytowanego użytkownika, docelową rolę i flagę dostępu do SMS.</param>
-        /// <returns>Kod 200 po zapisaniu uprawnień, 403 przy próbie nadania wyższej roli niż własna lub 404, gdy brak użytkownika.</returns>
-        [Authorize(Roles = "0,1,2")]
+        /// <param name="request">Obiekt zawierający identyfikator edytowanego użytkownika, docelową rolę (0–3) i flagę dostępu do SMS.</param>
+        /// <returns>Kod 200 po zapisaniu uprawnień, 403 przy próbie edycji siebie lub nadania równej/wyższej roli albo 404, gdy brak użytkownika.</returns>
+        [Authorize(Roles = "0,1")]
         [HttpPut("UpdatePermissions")]
         public async Task<IActionResult> UpdatePermissions([FromBody] UpdateUserRequest request)
         {
@@ -397,7 +509,12 @@ namespace WebAPI
                 return Unauthorized();
             }
 
-            if (request.Role < actorRole)
+            if (request.Id == actorId)
+            {
+                return Forbid();
+            }
+
+            if (actorRole > 0 && request.Role <= actorRole)
             {
                 return Forbid();
             }
@@ -503,13 +620,14 @@ namespace WebAPI
                 _context.ExternalMembers.Add(newExMember);
                 await _context.SaveChangesAsync();
 
+                string clientIp = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
                 var consent = new UserConsent
                 {
                     ExternalMemberId = newExMember.Id,
                     ConsentType = "sms_contact_consent",
                     Status = "accepted",
                     DocumentVersion = "v1.0_2026-03",
-                    IpAddress = request.UserIp ?? "unknown",
+                    IpAddress = clientIp,
                     CreatedAt = DateTime.UtcNow
                 };
 
@@ -555,12 +673,12 @@ namespace WebAPI
         }
 
         /// <summary>
-        /// Trwale usuwa konto wskazanego użytkownika z bazy danych z poziomu panelu administracyjnego,
-        /// pod warunkiem że zalogowany administrator/zelator posiada wyższe uprawnienia niż usuwane konto.
+        /// Trwale usuwa konto wskazanego użytkownika z bazy danych z poziomu panelu administracyjnego (wyłącznie dla Administratora – rola 0).
+        /// W ramach transakcji usuwa także wpisy w <c>user_consents</c> oraz anonimizuje autorstwo ogłoszeń.
         /// </summary>
         /// <param name="request">Obiekt żądania zawierający identyfikator konta przeznaczonego do usunięcia.</param>
-        /// <returns>Komunikat potwierdzający usunięcie konta (200), kod 401 w razie braku uprawnień/użytkownika lub 500 przy błędzie bazy.</returns>
-        [Authorize(Roles = "0,1,2")]
+        /// <returns>Komunikat potwierdzający usunięcie konta (200), kod 403 przy próbie usunięcia własnego konta, 404 gdy brak użytkownika lub 500 przy błędzie bazy.</returns>
+        [Authorize(Roles = "0")]
         [HttpDelete("deleteUser")]
         public async Task<IActionResult> DeleteAccount([FromBody] DeleteRequest request)
         {
@@ -569,15 +687,49 @@ namespace WebAPI
                 return Unauthorized();
             }
 
-            var user = await ManagedUsers(actorRole, actorId).FirstOrDefaultAsync(u => u.Id == request.Id);
+            if (request == null || request.Id == actorId)
+            {
+                return Forbid();
+            }
+
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == request.Id);
             if (user == null)
             {
-                return Unauthorized("Nieznaleziono");
+                return NotFound("Nie znaleziono użytkownika.");
             }
 
             using var transaction = await _context.Database.BeginTransactionAsync();
             try
             {
+                var userConsents = await _context.UserConsents
+                    .Where(c => c.UserId == user.Id)
+                    .ToListAsync();
+                if (userConsents.Count > 0)
+                {
+                    _context.UserConsents.RemoveRange(userConsents);
+                }
+
+                string fullName = $"{user.Name} {user.Surname}".Trim();
+                if (!string.IsNullOrWhiteSpace(fullName))
+                {
+                    var userRosaryIds = await _context.UsersRosary
+                        .Where(ur => ur.UserId == user.Id)
+                        .Select(ur => ur.RosaryId)
+                        .ToListAsync();
+
+                    if (userRosaryIds.Count > 0)
+                    {
+                        var authoredMessages = await _context.RosaryMessages
+                            .Where(m => userRosaryIds.Contains(m.RosaryId) && m.AuthorName == fullName)
+                            .ToListAsync();
+
+                        foreach (var message in authoredMessages)
+                        {
+                            message.AuthorName = "Usunięty użytkownik";
+                        }
+                    }
+                }
+
                 _context.Users.Remove(user);
                 await _context.SaveChangesAsync();
                 await transaction.CommitAsync();
@@ -586,7 +738,8 @@ namespace WebAPI
             catch (Exception ex)
             {
                 await transaction.RollbackAsync();
-                return StatusCode(500, $"Błąd: {ex.Message} | Inner: {ex.InnerException?.Message}");
+                _logger.LogError(ex, "Błąd podczas usuwania konta użytkownika {UserId}.", request.Id);
+                return Problem(title: "Nie udało się usunąć konta użytkownika.", statusCode: 500);
             }
         }
 
@@ -712,7 +865,7 @@ namespace WebAPI
             {
                 await transaction.RollbackAsync();
                 _logger.LogError(ex, "Błąd aktualizacji róży {RosaryId}.", rosaryId);
-                return BadRequest($"Błąd aktualizacji róży: {ex.Message}");
+                return Problem(title: "Nie udało się zapisać zmian w róży różańcowej.", statusCode: 500);
             }
         }
 
@@ -882,7 +1035,7 @@ namespace WebAPI
             {
                 await transaction.RollbackAsync();
                 _logger.LogError(ex, "Błąd aktualizacji parafii {ParishId}.", parishId);
-                return BadRequest($"Błąd aktualizacji parafii: {ex.Message}");
+                return Problem(title: "Nie udało się zapisać zmian w parafii.", statusCode: 500);
             }
         }
 
@@ -944,5 +1097,13 @@ namespace WebAPI
         /// <param name="Name">Nowa nazwa parafii.</param>
         /// <param name="ZelatorId">Opcjonalny identyfikator głównego zelatora (<c>Role == 1</c>) lub <c>0</c>, aby odpiąć przypisanie.</param>
         public sealed record UpdateParishRequest(string Name, int? ZelatorId);
+
+        /// <summary>
+        /// Rekord transportowy (DTO) służący do aktualizacji treści istniejącego rozważania różańcowego.
+        /// </summary>
+        /// <param name="Title">Pełna nazwa tajemnicy różańcowej.</param>
+        /// <param name="Date">Numer dnia rozważania (0–31).</param>
+        /// <param name="Content">Nowa treść HTML rozważania.</param>
+        public sealed record ModifyMeditationRequest(string Title, int Date, string Content);
     }
 }

@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using System.IdentityModel.Tokens.Jwt;
@@ -21,16 +22,22 @@ public class AuthController : ControllerBase
 
     private readonly ApplicationDbContext _context;
     private readonly IConfiguration _configuration;
+    private readonly ILogger<AuthController> _logger;
 
     /// <summary>
     /// Inicjalizuje nową instancję kontrolera <see cref="AuthController"/>.
     /// </summary>
     /// <param name="context">Kontekst bazy danych Entity Framework Core służący do dostępu do tabel użytkowników i zgód.</param>
     /// <param name="configuration">Konfiguracja aplikacji udostępniająca m.in. klucz podpisu JWT (<c>JwtSettings:SecretKey</c>).</param>
-    public AuthController(ApplicationDbContext context, IConfiguration configuration)
+    /// <param name="logger">Rejestrator zdarzeń i błędów uwierzytelniania po stronie serwera.</param>
+    public AuthController(
+        ApplicationDbContext context,
+        IConfiguration configuration,
+        ILogger<AuthController> logger)
     {
         _context = context;
         _configuration = configuration;
+        _logger = logger;
     }
 
     /// <summary>
@@ -40,10 +47,17 @@ public class AuthController : ControllerBase
     /// <param name="request">Dane logowania obejmujące nazwę użytkownika (<c>Username</c>) oraz hasło w postaci jawnej.</param>
     /// <returns>Obiekt JSON z wygenerowanym tokenem JWT (200) lub kod 401 w przypadku błędnego loginu bądź hasła.</returns>
     [AllowAnonymous]
+    [EnableRateLimiting("auth")]
     [HttpPost("login")]
     public async Task<IActionResult> Login([FromBody] LoginRequest request)
     {
-        var user = await _context.Users.FirstOrDefaultAsync(u => u.Username == request.Username);
+        if (request == null || string.IsNullOrWhiteSpace(request.Username) || string.IsNullOrEmpty(request.Password))
+        {
+            return Unauthorized("Nieprawidłowy login lub hasło");
+        }
+
+        string normalizedUsername = request.Username.Trim();
+        var user = await _context.Users.FirstOrDefaultAsync(u => u.Username == normalizedUsername);
 
         if (user == null || !VerifyPassword(request.Password, user.PasswordHash))
         {
@@ -54,18 +68,26 @@ public class AuthController : ControllerBase
     }
 
     /// <summary>
-    /// Tworzy i podpisuje algorytmem HMAC-SHA256 token JWT ważny przez 1 rok,
-    /// umieszczając w nim imię i nazwisko, identyfikator, rolę, e-mail oraz numer wersji sesji (<c>token_version</c>).
+    /// Tworzy i podpisuje algorytmem HMAC-SHA256 token JWT zawierający wystawcę (<c>Issuer</c>), odbiorcę (<c>Audience</c>),
+    /// imię i nazwisko, identyfikator, rolę, e-mail oraz numer wersji sesji (<c>token_version</c>).
     /// </summary>
     /// <param name="user">Encja zalogowanego użytkownika, dla którego generowany jest token dostępowy.</param>
     /// <returns>Zserializowany ciąg znaków reprezentujący token JWT Bearer.</returns>
     private string CreateToken(User user)
     {
         var tokenHandler = new JwtSecurityTokenHandler();
-        var key = Encoding.ASCII.GetBytes(_configuration["JwtSettings:SecretKey"]!);
+        var key = Encoding.UTF8.GetBytes(_configuration["JwtSettings:SecretKey"]!);
+        string issuer = string.IsNullOrWhiteSpace(_configuration["JwtSettings:Issuer"])
+            ? "https://api.rosaryapi.pl"
+            : _configuration["JwtSettings:Issuer"]!;
+        string audience = string.IsNullOrWhiteSpace(_configuration["JwtSettings:Audience"])
+            ? "com.sbakapps.rozancowyszlak"
+            : _configuration["JwtSettings:Audience"]!;
 
         var tokenDescriptor = new SecurityTokenDescriptor
         {
+            Issuer = issuer,
+            Audience = audience,
             Subject = new ClaimsIdentity(new[]
             {
                 new Claim(ClaimTypes.Name, user.Name + " " + user.Surname),
@@ -74,7 +96,7 @@ public class AuthController : ControllerBase
                 new Claim(ClaimTypes.Email, user.Username),
                 new Claim(TokenVersionClaim, user.TokenVersion.ToString(), ClaimValueTypes.Integer)
             }),
-            Expires = DateTime.UtcNow.AddYears(1),
+            Expires = DateTime.UtcNow.AddDays(90),
             SigningCredentials = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256Signature)
         };
 
@@ -83,17 +105,24 @@ public class AuthController : ControllerBase
 
     /// <summary>
     /// Rejestruje nowe konto zwykłego użytkownika (<c>Role = 3</c>) z hasłem zahaszowanym przez BCrypt
-    /// oraz w ramach jednej transakcji zapisuje rekord akceptacji regulaminu i polityki prywatności.
+    /// oraz w ramach jednej transakcji zapisuje rekord akceptacji regulaminu i polityki prywatności z adresem IP pobranym po stronie serwera.
     /// </summary>
-    /// <param name="request">Dane formularza rejestracyjnego zawierające imię, nazwisko, e-mail, hasło, opcjonalną parafię i adres IP.</param>
-    /// <returns>Komunikat potwierdzający utworzenie konta (200), kod 400 gdy e-mail jest już zajęty lub 500 przy błędzie bazy.</returns>
+    /// <param name="request">Dane formularza rejestracyjnego zawierające imię, nazwisko, e-mail, hasło oraz opcjonalną parafię.</param>
+    /// <returns>Komunikat potwierdzający utworzenie konta (200), kod 400 przy błędnych danych lub 500 przy błędzie bazy.</returns>
     [AllowAnonymous]
+    [EnableRateLimiting("auth")]
     [HttpPost("register")]
     public async Task<IActionResult> Register([FromBody] RegisterRequest request)
     {
-        if (await _context.Users.AnyAsync(u => u.Username == request.Username))
+        string normalizedEmail = request.Username.Trim();
+        if (await _context.Users.AnyAsync(u => u.Username == normalizedEmail))
         {
             return BadRequest("Użytkownik o tej nazwie już istnieje.");
+        }
+
+        if (request.Parish.HasValue && !await _context.Parishes.AnyAsync(p => p.Id == request.Parish.Value))
+        {
+            return BadRequest("Wybrana parafia nie istnieje.");
         }
 
         using var transaction = await _context.Database.BeginTransactionAsync();
@@ -102,9 +131,9 @@ public class AuthController : ControllerBase
             string hashedPassword = BCrypt.Net.BCrypt.HashPassword(request.Password);
             var newUser = new User
             {
-                Name = request.Name,
-                Surname = request.Surname,
-                Username = request.Username,
+                Name = request.Name.Trim(),
+                Surname = request.Surname.Trim(),
+                Username = normalizedEmail,
                 PasswordHash = hashedPassword,
                 Parish = request.Parish,
                 Role = 3
@@ -113,13 +142,14 @@ public class AuthController : ControllerBase
             _context.Users.Add(newUser);
             await _context.SaveChangesAsync();
 
+            string clientIp = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
             var consent = new UserConsent
             {
                 UserId = newUser.Id,
                 ConsentType = "terms_and_privacy",
                 Status = "accepted",
                 DocumentVersion = "v1.0_2026-03",
-                IpAddress = request.UserIp ?? "unknown",
+                IpAddress = clientIp,
                 CreatedAt = DateTime.UtcNow
             };
 
@@ -131,7 +161,8 @@ public class AuthController : ControllerBase
         catch (Exception ex)
         {
             await transaction.RollbackAsync();
-            return StatusCode(500, $"Błąd: {ex.Message} | Inner: {ex.InnerException?.Message}");
+            _logger.LogError(ex, "Błąd podczas rejestracji użytkownika {Email}.", normalizedEmail);
+            return Problem(title: "Nie udało się utworzyć konta. Spróbuj ponownie później.", statusCode: 500);
         }
     }
 
@@ -173,11 +204,11 @@ public class AuthController : ControllerBase
     }
 
     /// <summary>
-    /// Aktualizuje podstawowe dane profilu zalogowanego użytkownika (imię, nazwisko, adres e-mail)
-    /// i zwraca nowo wygenerowany token JWT zawierający zaktualizowane oświadczenia.
+    /// Aktualizuje podstawowe dane profilu zalogowanego użytkownika (imię, nazwisko, adres e-mail),
+    /// sprawdza unikalność nowego adresu e-mail, inkrementuje wersję sesji oraz zwraca nowy token JWT.
     /// </summary>
     /// <param name="request">Obiekt zawierający identyfikator edytowanego konta oraz nowe imię, nazwisko i adres e-mail.</param>
-    /// <returns>Nowy token JWT (200), kod 403 przy próbie edycji cudzego konta, 401 bez autoryzacji lub 404, gdy brak użytkownika.</returns>
+    /// <returns>Nowy token JWT (200), kod 400 przy zajętym e-mailu, 403 przy próbie edycji cudzego konta, 401 bez autoryzacji lub 404, gdy brak użytkownika.</returns>
     [HttpPut("Edit")]
     public async Task<IActionResult> Edit([FromBody] EditRequest request)
     {
@@ -197,19 +228,27 @@ public class AuthController : ControllerBase
             return NotFound();
         }
 
-        user.Name = request.Name;
-        user.Surname = request.Surname;
-        user.Username = request.Email;
+        string normalizedEmail = request.Email.Trim();
+        if (await _context.Users.AnyAsync(u => u.Username == normalizedEmail && u.Id != userId))
+        {
+            return BadRequest("Ten adres e-mail jest już przypisany do innego konta.");
+        }
+
+        user.Name = request.Name.Trim();
+        user.Surname = request.Surname.Trim();
+        user.Username = normalizedEmail;
+        user.TokenVersion++;
         await _context.SaveChangesAsync();
         return Ok(new { Token = CreateToken(user) });
     }
 
     /// <summary>
     /// Zmienia hasło zalogowanego użytkownika na nowe po uprzednim zweryfikowaniu starego hasła.
-    /// Nowe hasło jest zapisywane w bazie danych wyłącznie w postaci skrótu BCrypt.
+    /// Nowe hasło jest zapisywane jako skrót BCrypt, a inkrementacja <c>TokenVersion</c> natychmiast unieważnia dotychczasowe sesje na innych urządzeniach.
     /// </summary>
     /// <param name="request">Obiekt zawierający identyfikator użytkownika, dotychczasowe hasło oraz nowe hasło.</param>
-    /// <returns>Komunikat o zmianie hasła (200), kod 401 przy błędnym starym haśle, 403 przy niezgodnym ID lub 500 przy błędzie bazy.</returns>
+    /// <returns>Komunikat o zmianie hasła i odświeżony token JWT (200), kod 401 przy błędnym starym haśle, 403 przy niezgodnym ID lub 500 przy błędzie bazy.</returns>
+    [EnableRateLimiting("auth")]
     [HttpPut("changePassword")]
     public async Task<IActionResult> ChangePassword([FromBody] EditPasswordRequest request)
     {
@@ -234,23 +273,29 @@ public class AuthController : ControllerBase
         {
             string hashedPassword = BCrypt.Net.BCrypt.HashPassword(request.NewPassword);
             user.PasswordHash = hashedPassword;
+            user.TokenVersion++;
             await _context.SaveChangesAsync();
             await transaction.CommitAsync();
-            return Ok(new { message = "Hasło zostało pomyślnie zmienione" });
+            return Ok(new
+            {
+                message = "Hasło zostało pomyślnie zmienione",
+                Token = CreateToken(user)
+            });
         }
         catch (Exception ex)
         {
             await transaction.RollbackAsync();
-            return StatusCode(500, $"Błąd: {ex.Message} | Inner: {ex.InnerException?.Message}");
+            _logger.LogError(ex, "Błąd podczas zmiany hasła użytkownika {UserId}.", userId);
+            return Problem(title: "Nie udało się zmienić hasła. Spróbuj ponownie później.", statusCode: 500);
         }
     }
 
     /// <summary>
-    /// Trwale usuwa konto aktualnie zalogowanego użytkownika wraz z kaskadowymi powiązaniami w różach
+    /// Trwale usuwa konto aktualnie zalogowanego użytkownika wraz z powiązaniami w różach, zapisami zgód i anonimizacją autorstwa ogłoszeń
     /// po poprawnym potwierdzeniu operacji hasłem do konta.
     /// </summary>
     /// <param name="request">Obiekt zawierający identyfikator usuwanego konta oraz hasło potwierdzające tożsamość.</param>
-    /// <returns>Komunikat o usunięciu konta (200), kod 401 przy błędnym haśle, 403 przy niezgodnym ID lub 500 w razie błędu.</returns>
+    /// <returns>Komunikat o usunięciu konta (200), kod 400/401 przy błędnym haśle, 403 przy niezgodnym ID lub 500 w razie błędu.</returns>
     [HttpDelete("delete")]
     public async Task<IActionResult> DeleteAccount([FromBody] DeleteRequest request)
     {
@@ -259,9 +304,14 @@ public class AuthController : ControllerBase
             return Unauthorized();
         }
 
-        if (request.Id != userId)
+        if (request == null || request.Id != userId)
         {
             return Forbid();
+        }
+
+        if (string.IsNullOrEmpty(request.Password))
+        {
+            return BadRequest("Hasło jest wymagane do usunięcia konta.");
         }
 
         var user = await _context.Users.FindAsync(userId);
@@ -273,6 +323,37 @@ public class AuthController : ControllerBase
         using var transaction = await _context.Database.BeginTransactionAsync();
         try
         {
+            // Usunięcie powiązanych zgód użytkownika (wraz z adresem IP)
+            var userConsents = await _context.UserConsents
+                .Where(c => c.UserId == userId)
+                .ToListAsync();
+            if (userConsents.Count > 0)
+            {
+                _context.UserConsents.RemoveRange(userConsents);
+            }
+
+            // Anonimizacja nazwiska autora w ogłoszeniach opublikowanych w różach użytkownika
+            string fullName = $"{user.Name} {user.Surname}".Trim();
+            if (!string.IsNullOrWhiteSpace(fullName))
+            {
+                var userRosaryIds = await _context.UsersRosary
+                    .Where(ur => ur.UserId == userId)
+                    .Select(ur => ur.RosaryId)
+                    .ToListAsync();
+
+                if (userRosaryIds.Count > 0)
+                {
+                    var authoredMessages = await _context.RosaryMessages
+                        .Where(m => userRosaryIds.Contains(m.RosaryId) && m.AuthorName == fullName)
+                        .ToListAsync();
+
+                    foreach (var message in authoredMessages)
+                    {
+                        message.AuthorName = "Usunięty użytkownik";
+                    }
+                }
+            }
+
             _context.Users.Remove(user);
             await _context.SaveChangesAsync();
             await transaction.CommitAsync();
@@ -281,7 +362,8 @@ public class AuthController : ControllerBase
         catch (Exception ex)
         {
             await transaction.RollbackAsync();
-            return StatusCode(500, $"Błąd: {ex.Message} | Inner: {ex.InnerException?.Message}");
+            _logger.LogError(ex, "Błąd podczas usuwania konta użytkownika {UserId}.", userId);
+            return Problem(title: "Nie udało się usunąć konta. Spróbuj ponownie później.", statusCode: 500);
         }
     }
 }

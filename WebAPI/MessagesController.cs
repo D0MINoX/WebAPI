@@ -99,6 +99,43 @@ namespace WebAPI
         }
 
         /// <summary>
+        /// Usuwa wskazane ogłoszenie róży różańcowej przez uprawnionego lidera (administratora, głównego zelatora lub zelatora z dostępem do tej róży).
+        /// Zapewnia podstawową moderację treści publikowanych w grupie.
+        /// </summary>
+        /// <param name="messageId">Identyfikator ogłoszenia przeznaczonego do usunięcia.</param>
+        /// <returns>Komunikat potwierdzający usunięcie (200), kod 401/403 przy braku uprawnień lub 404, gdy ogłoszenie nie istnieje.</returns>
+        [HttpDelete("deleteMessage/{messageId}")]
+        [Authorize(Roles = "0,1,2")]
+        public async Task<IActionResult> DeleteMessage(int messageId)
+        {
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int userId))
+            {
+                return Unauthorized();
+            }
+
+            var message = await _context.RosaryMessages.FindAsync(messageId);
+            if (message == null)
+            {
+                return NotFound("Nie znaleziono wskazanego ogłoszenia.");
+            }
+
+            if (!await RosaryAccess.CanAccessAsync(_context, User, message.RosaryId))
+            {
+                return Forbid();
+            }
+
+            bool isAdminOrMain = User.IsInRole("0") || User.IsInRole("1");
+            if (!isAdminOrMain && !await _context.Users.AnyAsync(user => user.Id == userId && user.canSendSMS))
+            {
+                return Forbid();
+            }
+
+            _context.RosaryMessages.Remove(message);
+            await _context.SaveChangesAsync();
+            return Ok(new { message = "Ogłoszenie zostało usunięte." });
+        }
+
+        /// <summary>
         /// Pobiera samą listę numerów telefonów zewnętrznych członków wskazanej róży różańcowej
         /// na potrzeby otwarcia natywnego kompozytora wiadomości SMS na urządzeniu uprawnionego zelatora/administratora.
         /// </summary>

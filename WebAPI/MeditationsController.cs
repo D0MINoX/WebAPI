@@ -134,8 +134,18 @@ namespace WebAPI
                 return NotFound("Brak nagrania audio dla wybranego dnia.");
             }
 
-            Response.Headers.CacheControl = "public, max-age=2592000";
-            return PhysicalFile(filePath, "audio/mpeg", enableRangeProcessing: true);
+            var fileInfo = new FileInfo(filePath);
+            var lastModified = new DateTimeOffset(fileInfo.LastWriteTimeUtc, TimeSpan.Zero);
+            var entityTag = new Microsoft.Net.Http.Headers.EntityTagHeaderValue(
+                $"\"{fileInfo.Length:x}-{fileInfo.LastWriteTimeUtc.Ticks:x}\"");
+
+            Response.Headers.CacheControl = "public, max-age=3600, must-revalidate";
+            return PhysicalFile(
+                filePath,
+                "audio/mpeg",
+                lastModified: lastModified,
+                entityTag: entityTag,
+                enableRangeProcessing: true);
         }
 
         /// <summary>
@@ -208,8 +218,8 @@ namespace WebAPI
         /// <returns>Podsumowanie zapisanego pliku (200), kod 400 przy niepoprawnych danych/formacie, 404 dla nieznanej tajemnicy lub 500 w razie błędu zapisu na dysku.</returns>
         [Authorize(Roles = "0")]
         [HttpPost("audio/upload")]
-        [RequestSizeLimit(MaxAudioFileBytes)]
-        [RequestFormLimits(MultipartBodyLengthLimit = MaxAudioFileBytes)]
+        [RequestSizeLimit(MaxAudioFileBytes + 1_048_576)]
+        [RequestFormLimits(MultipartBodyLengthLimit = MaxAudioFileBytes + 1_048_576)]
         public async Task<IActionResult> UploadMeditationAudio(
             [FromForm] string title,
             [FromForm] int date,
@@ -239,6 +249,14 @@ namespace WebAPI
             if (!string.Equals(extension, ".mp3", StringComparison.OrdinalIgnoreCase))
             {
                 return BadRequest("Obsługiwane są wyłącznie pliki w formacie .mp3.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(file.ContentType)
+                && !string.Equals(file.ContentType, "audio/mpeg", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(file.ContentType, "audio/mp3", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(file.ContentType, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Nieobsługiwany typ MIME pliku. Wymagany jest plik MP3 (audio/mpeg).");
             }
 
             string mysteryDir = Path.Combine(ResolveAudioRoot(), folderName);
@@ -350,19 +368,32 @@ namespace WebAPI
         }
 
         /// <summary>
-        /// Zapisuje fakt odmówienia modlitwy w danym dniu przez użytkownika,
+        /// Zapisuje fakt odmówienia modlitwy w danym dniu przez aktualnie zalogowanego użytkownika,
         /// wywołując procedurę składowaną <c>RecordPrayer</c> w bazie danych MySQL.
+        /// Identyfikator użytkownika pochodzi wyłącznie z tokenu JWT.
         /// </summary>
-        /// <param name="request">Obiekt zawierający identyfikator użytkownika (<c>UserId</c>) oraz datę ukończenia modlitwy (<c>Date</c>).</param>
-        /// <returns>Komunikat potwierdzający rejestrację modlitwy (200), kod 400 dla nieprawidłowych danych lub 500 w razie błędu bazy.</returns>
-        [AllowAnonymous]
+        /// <param name="request">Obiekt zawierający datę ukończenia modlitwy (<c>Date</c>) oraz opcjonalnie własny identyfikator użytkownika.</param>
+        /// <returns>Komunikat potwierdzający rejestrację modlitwy (200), kod 401 bez autoryzacji, 403 przy próbie zapisu dla innego konta lub 500 w razie błędu bazy.</returns>
+        [Authorize]
         [HttpPost("RecordPrayer")]
         public async Task<IActionResult> RecordPrayer([FromBody] Record request)
         {
-            if (request == null || request.UserId <= 0)
+            if (!int.TryParse(User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, out int actorId) || actorId <= 0)
             {
-                return BadRequest(new { message = "Nieprawidłowe dane użytkownika." });
+                return Unauthorized();
             }
+
+            if (request == null)
+            {
+                return BadRequest(new { message = "Nieprawidłowe dane modlitwy." });
+            }
+
+            if (request.UserId > 0 && request.UserId != actorId)
+            {
+                return Forbid();
+            }
+
+            DateTime prayerDate = request.Date == default ? DateTime.UtcNow.Date : request.Date.Date;
 
             try
             {
@@ -373,8 +404,8 @@ namespace WebAPI
                     using (var command = new MySqlCommand("RecordPrayer", connection))
                     {
                         command.CommandType = CommandType.StoredProcedure;
-                        command.Parameters.AddWithValue("p_UserId", request.UserId);
-                        command.Parameters.AddWithValue("p_Date", request.Date.Date);
+                        command.Parameters.AddWithValue("p_UserId", actorId);
+                        command.Parameters.AddWithValue("p_Date", prayerDate);
 
                         await command.ExecuteNonQueryAsync();
                     }

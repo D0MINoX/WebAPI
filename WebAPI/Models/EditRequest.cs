@@ -1,7 +1,19 @@
-﻿public class EditRequest
+﻿using System.ComponentModel.DataAnnotations;
+
+public class EditRequest
 {
     public int id { get; set; }
-    public string Name { get; set; }
-    public string Surname { get; set; }
-    public string Email { get; set; }
+
+    [Required]
+    [MaxLength(100)]
+    public required string Name { get; set; }
+
+    [Required]
+    [MaxLength(100)]
+    public required string Surname { get; set; }
+
+    [Required]
+    [EmailAddress]
+    [MaxLength(200)]
+    public required string Email { get; set; }
 }

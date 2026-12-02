@@ -1,9 +1,12 @@
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using System.Security.Claims;
 using System.Text;
+using System.Threading.RateLimiting;
 using WebAPI.Data;
 
 // Konfiguracja hosta i kolejki gniazd sieciowych Kestrel
@@ -21,9 +24,19 @@ builder.Services.AddSwaggerGen(options =>
     // Miejsce na dodatkową konfigurację Swaggera (np. komentarze XML)
 });
 
+// Obsługa nagłówków przekierowywanych przez reverse proxy (dla poprawnego rozpoznawania IP klienta i HTTPS)
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+});
+
 // Pobranie ustawień i klucza podpisującego tokeny JWT
 var jwtSettings = builder.Configuration.GetSection("JwtSettings");
-var key = Encoding.ASCII.GetBytes(jwtSettings["SecretKey"]!);
+var secretKey = jwtSettings["SecretKey"]
+    ?? throw new InvalidOperationException("Brak konfiguracji JwtSettings:SecretKey.");
+var key = Encoding.UTF8.GetBytes(secretKey);
+var jwtIssuer = string.IsNullOrWhiteSpace(jwtSettings["Issuer"]) ? "https://api.rosaryapi.pl" : jwtSettings["Issuer"]!;
+var jwtAudience = string.IsNullOrWhiteSpace(jwtSettings["Audience"]) ? "com.sbakapps.rozancowyszlak" : jwtSettings["Audience"]!;
 
 // Konfiguracja uwierzytelniania opartego o tokeny JWT Bearer
 builder.Services.AddAuthentication(options =>
@@ -37,8 +50,10 @@ builder.Services.AddAuthentication(options =>
     {
         ValidateIssuerSigningKey = true,
         IssuerSigningKey = new SymmetricSecurityKey(key),
-        ValidateIssuer = false,
-        ValidateAudience = false,
+        ValidateIssuer = true,
+        ValidIssuer = jwtIssuer,
+        ValidateAudience = true,
+        ValidAudience = jwtAudience,
         RequireExpirationTime = true,
         ValidateLifetime = true,
         ClockSkew = TimeSpan.Zero
@@ -95,17 +110,69 @@ builder.Services.AddAuthorization(options =>
         .Build();
 });
 
+// Ograniczanie liczby żądań (Rate Limiting) chroniące przed brute-force i zalewaniem endpointów publicznych
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, cancellationToken) =>
+    {
+        context.HttpContext.Response.ContentType = "application/json; charset=utf-8";
+        await context.HttpContext.Response.WriteAsync(
+            "{\"message\":\"Zbyt wiele żądań. Spróbuj ponownie za chwilę.\"}",
+            cancellationToken);
+    };
+
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+    {
+        string clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(clientIp, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 120,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        });
+    });
+
+    options.AddPolicy("auth", httpContext =>
+    {
+        string clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter($"auth:{clientIp}", _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 15,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        });
+    });
+
+    options.AddPolicy("public_submit", httpContext =>
+    {
+        string clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter($"submit:{clientIp}", _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 5,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        });
+    });
+});
+
 // Rejestracja kontekstu bazy danych MySQL
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
 builder.Services.AddDbContext<ApplicationDbContext>(options =>
     options.UseMySql(connectionString, ServerVersion.AutoDetect(connectionString)));
 
-// Konfiguracja polityki CORS
+// Konfiguracja zawężonej polityki CORS dla dozwolonych domen webowych (aplikacje mobilne natywne nie podlegają CORS)
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>();
+if (allowedOrigins == null || allowedOrigins.Length == 0)
+{
+    allowedOrigins = ["https://info.rosaryapi.pl", "https://api.rosaryapi.pl", "https://rosaryapi.pl"];
+}
+
 builder.Services.AddCors(options =>
 {
-    options.AddPolicy("AllowAll", policy =>
+    options.AddPolicy("RestrictedOrigins", policy =>
     {
-        policy.AllowAnyOrigin()
+        policy.WithOrigins(allowedOrigins)
               .AllowAnyHeader()
               .AllowAnyMethod();
     });
@@ -113,13 +180,38 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+app.UseForwardedHeaders();
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
     app.UseSwaggerUI();
 }
+else
+{
+    // Globalna obsługa nieprzechwyconych wyjątków bez ujawniania szczegółów wewnętrznych
+    app.UseExceptionHandler(errorApp =>
+    {
+        errorApp.Run(async context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+            context.Response.ContentType = "application/json; charset=utf-8";
+            await context.Response.WriteAsync("{\"message\":\"Wystąpił nieoczekiwany błąd serwera.\"}");
+        });
+    });
+    // HTTPS jest wymuszane po stronie Cloudflare Tunnel; Kestrel nasłuchuje lokalnie na 127.0.0.1:5000
+    app.UseHsts();
+}
 
-app.UseCors("AllowAll");
+// Podstawowe nagłówki bezpieczeństwa HTTP
+app.Use(async (context, next) =>
+{
+    context.Response.Headers.XContentTypeOptions = "nosniff";
+    await next();
+});
+
+app.UseCors("RestrictedOrigins");
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
