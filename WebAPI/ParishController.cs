@@ -1,30 +1,28 @@
 ﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using System.Security.Claims;
 using WebAPI.Data;
 
 namespace WebAPI
 {
     /// <summary>
-    /// Kontroler odpowiadający za udostępnianie listy parafii podczas rejestracji i dołączania do róż
-    /// oraz sprawdzanie parafii przypisanej do konkretnego konta użytkownika.
+    /// Kontroler odpowiadający za udostępnianie listy parafii podczas rejestracji i wyboru róży
+    /// oraz sprawdzanie parafii przypisanej do konta uwierzytelnionego użytkownika.
     /// </summary>
     [ApiController]
     [Route("api/[controller]")]
     public class ParishController : ControllerBase
     {
         private readonly ApplicationDbContext _context;
-        private readonly IConfiguration _configuration;
 
         /// <summary>
         /// Inicjalizuje nową instancję kontrolera <see cref="ParishController"/>.
         /// </summary>
         /// <param name="context">Kontekst bazy danych udostępniający tabele parafii i użytkowników.</param>
-        /// <param name="configuration">Konfiguracja aplikacji ASP.NET Core.</param>
-        public ParishController(ApplicationDbContext context, IConfiguration configuration)
+        public ParishController(ApplicationDbContext context)
         {
             _context = context;
-            _configuration = configuration;
         }
 
         /// <summary>
@@ -53,15 +51,26 @@ namespace WebAPI
         }
 
         /// <summary>
-        /// Zwraca identyfikator oraz nazwę parafii powiązanej z kontem wskazanego użytkownika.
-        /// Jeżeli użytkownik nie wybrał parafii, zwraca bezpieczny obiekt zastępczy z <c>Id = -1</c>.
+        /// Zwraca identyfikator oraz nazwę parafii powiązanej z kontem zalogowanego użytkownika (lub dowolnego użytkownika dla ról 0–1).
+        /// Jeżeli użytkownik nie wybrał parafii, zwraca obiekt zastępczy z <c>Id = -1</c>.
         /// </summary>
         /// <param name="UserId">Identyfikator użytkownika w tabeli <c>Users</c>.</param>
-        /// <returns>Obiekt z identyfikatorem i nazwą parafii (200) lub kod 404, gdy użytkownik o podanym ID nie istnieje.</returns>
-        [AllowAnonymous]
+        /// <returns>Obiekt z identyfikatorem i nazwą parafii (200), kod 401 bez autoryzacji, 403 przy próbie odczytu cudzego konta lub 404, gdy użytkownik nie istnieje.</returns>
+        [Authorize]
         [HttpGet("getUserParish/{UserId}")]
         public async Task<IActionResult> GetUserParish(int UserId)
         {
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int actorId))
+            {
+                return Unauthorized();
+            }
+
+            bool isAdminOrMainZelator = User.IsInRole("0") || User.IsInRole("1");
+            if (!isAdminOrMainZelator && actorId != UserId)
+            {
+                return Forbid();
+            }
+
             var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == UserId);
             if (user == null)
             {

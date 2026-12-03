@@ -30,8 +30,37 @@ namespace WebAPI
         }
 
         /// <summary>
+        /// Sprawdza, czy zalogowany użytkownik ma prawo odczytywać powiązania róż wskazanego użytkownika
+        /// (właściciel konta, administrator z rolą 0 lub moderator parafialny z rolą 1 dla użytkownika z tej samej parafii).
+        /// </summary>
+        private async Task<bool> CanInspectUserRosariesAsync(int actorId, int targetUserId)
+        {
+            if (targetUserId == actorId || User.IsInRole("0"))
+            {
+                return true;
+            }
+
+            if (!User.IsInRole("1"))
+            {
+                return false;
+            }
+
+            int? actorParish = await _context.Users
+                .Where(u => u.Id == actorId)
+                .Select(u => u.Parish)
+                .SingleOrDefaultAsync();
+
+            if (!actorParish.HasValue)
+            {
+                return false;
+            }
+
+            return await _context.Users.AnyAsync(u => u.Id == targetUserId && u.Parish == actorParish.Value);
+        }
+
+        /// <summary>
         /// Pobiera listę zatwierdzonych róż różańcowych (<c>isAuthorized == true</c>), do których należy wskazany użytkownik.
-        /// Dostęp mają wyłącznie sam właściciel konta oraz główni administratorzy (role 0 i 1).
+        /// Dostęp mają sam właściciel konta, administrator (rola 0) oraz główny zelator w obrębie własnej parafii (rola 1).
         /// </summary>
         /// <param name="userId">Identyfikator użytkownika, którego grupy różańcowe mają zostać zwrócone.</param>
         /// <returns>Lista zatwierdzonych róż użytkownika z polami <c>Id</c> i <c>Name</c> (200 — także pusta kolekcja) lub kod 401/403 przy braku uprawnień.</returns>
@@ -43,7 +72,7 @@ namespace WebAPI
                 return Unauthorized();
             }
 
-            if (userId != actorId && !User.IsInRole("0") && !User.IsInRole("1"))
+            if (!await CanInspectUserRosariesAsync(actorId, userId))
             {
                 return Forbid();
             }
@@ -63,7 +92,7 @@ namespace WebAPI
 
         /// <summary>
         /// Pobiera listę róż różańcowych, w których zgłoszenie wskazanego użytkownika oczekuje jeszcze na akceptację zelatora (<c>isAuthorized == false</c>).
-        /// Dostęp mają wyłącznie sam właściciel konta oraz administratorzy (role 0 i 1).
+        /// Dostęp mają sam właściciel konta, administrator (rola 0) oraz główny zelator w obrębie własnej parafii (rola 1).
         /// </summary>
         /// <param name="userId">Identyfikator użytkownika, którego oczekujące zgłoszenia mają zostać odczytane.</param>
         /// <returns>Lista oczekujących róż użytkownika z polami <c>Id</c> i <c>Name</c> (200) lub kod 401/403 przy braku uprawnień.</returns>
@@ -75,7 +104,7 @@ namespace WebAPI
                 return Unauthorized();
             }
 
-            if (userId != actorId && !User.IsInRole("0") && !User.IsInRole("1"))
+            if (!await CanInspectUserRosariesAsync(actorId, userId))
             {
                 return Forbid();
             }
@@ -135,13 +164,45 @@ namespace WebAPI
         }
 
         /// <summary>
-        /// Pobiera pełną listę wszystkich róż różańcowych zarejestrowanych w systemie niezależnie od parafii.
+        /// Pobiera listę róż różańcowych w zakresie uprawnień zalogowanego użytkownika:
+        /// wszystkie róże dla administratora (rola 0), róże własnej parafii dla moderatora parafialnego (rola 1) oraz przypisane róże dla pozostałych ról.
         /// </summary>
-        /// <returns>Kolekcja wszystkich róż różańcowych (200) lub kod 404, jeżeli nie utworzono jeszcze żadnej róży.</returns>
+        /// <returns>Kolekcja róż różańcowych w zakresie uprawnień użytkownika (200) lub kod 401/404.</returns>
         [HttpGet("rosaries")]
         public async Task<ActionResult<IEnumerable<object>>> GetAllRosaryNames()
         {
-            var names = await _context.Rosary
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int actorId))
+            {
+                return Unauthorized();
+            }
+
+            IQueryable<Rosary> query;
+            if (User.IsInRole("0"))
+            {
+                query = _context.Rosary;
+            }
+            else if (User.IsInRole("1"))
+            {
+                int? actorParish = await _context.Users
+                    .Where(u => u.Id == actorId)
+                    .Select(u => u.Parish)
+                    .SingleOrDefaultAsync();
+
+                if (!actorParish.HasValue)
+                {
+                    return Ok(Array.Empty<object>());
+                }
+
+                query = _context.Rosary.Where(r => r.ParishValue == actorParish.Value);
+            }
+            else
+            {
+                query = _context.UsersRosary
+                    .Where(ur => ur.UserId == actorId && ur.isAuthorized)
+                    .Select(ur => ur.Rosary);
+            }
+
+            var names = await query
                 .Select(ur => new
                 {
                     Id = ur.Id,
@@ -189,7 +250,7 @@ namespace WebAPI
             {
                 return BadRequest(existingMembership.isAuthorized
                     ? "Należysz już do tej róży."
-                    : "Twoja prośba o dołączenie do tej róży już oczekuje na zatwierdzenie przez Zelatora.");
+                    : "Twoje zgłoszenie o dostęp do komunikatów z tej róży już oczekuje na zatwierdzenie przez Zelatora.");
             }
 
             int authorizedMembersCount = await _context.UsersRosary
@@ -219,7 +280,7 @@ namespace WebAPI
             _context.UsersRosary.Add(newRosaryConn);
             await _context.SaveChangesAsync();
 
-            return Ok(new { message = "Wysłano prośbę o dołączenie do róży." });
+            return Ok(new { message = "Wysłano zgłoszenie o dostęp do komunikatów z róży." });
         }
 
         /// <summary>
