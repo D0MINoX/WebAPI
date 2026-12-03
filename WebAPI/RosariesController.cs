@@ -278,7 +278,14 @@ namespace WebAPI
 
             user.Parish = rosary.ParishValue;
             _context.UsersRosary.Add(newRosaryConn);
-            await _context.SaveChangesAsync();
+            try
+            {
+                await _context.SaveChangesAsync();
+            }
+            catch (DbUpdateException)
+            {
+                return BadRequest("Twoje zgłoszenie o dostęp do komunikatów z tej róży już oczekuje na zatwierdzenie przez Zelatora.");
+            }
 
             return Ok(new { message = "Wysłano zgłoszenie o dostęp do komunikatów z róży." });
         }

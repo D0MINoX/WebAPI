@@ -37,8 +37,20 @@ namespace WebAPI.Data
         {
             base.OnModelCreating(modelBuilder);
 
+            modelBuilder.Entity<User>(entity =>
+            {
+                entity.Property(u => u.Username)
+                    .HasMaxLength(200);
+                entity.HasIndex(u => u.Username)
+                    .IsUnique();
+            });
+
             modelBuilder.Entity<UserConsent>()
                 .ToTable("user_consents");
+
+            modelBuilder.Entity<UsersRosary>()
+                .HasIndex(ur => new { ur.UserId, ur.RosaryId })
+                .IsUnique();
 
             modelBuilder.Entity<UsersRosary>()
                 .HasOne(ur => ur.User)
