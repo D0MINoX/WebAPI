@@ -204,11 +204,11 @@ public class AuthController : ControllerBase
     }
 
     /// <summary>
-    /// Aktualizuje podstawowe dane profilu zalogowanego użytkownika (imię, nazwisko, adres e-mail),
-    /// sprawdza unikalność nowego adresu e-mail, inkrementuje wersję sesji oraz zwraca nowy token JWT.
+    /// Aktualizuje podstawowe dane profilu zalogowanego użytkownika (imię, nazwisko, adres e-mail oraz opcjonalnie parafię),
+    /// sprawdza unikalność nowego adresu e-mail i istnienie parafii, inkrementuje wersję sesji oraz zwraca nowy token JWT.
     /// </summary>
-    /// <param name="request">Obiekt zawierający identyfikator edytowanego konta oraz nowe imię, nazwisko i adres e-mail.</param>
-    /// <returns>Nowy token JWT (200), kod 400 przy zajętym e-mailu, 403 przy próbie edycji cudzego konta, 401 bez autoryzacji lub 404, gdy brak użytkownika.</returns>
+    /// <param name="request">Obiekt zawierający identyfikator edytowanego konta, nowe imię, nazwisko, adres e-mail oraz opcjonalnie ID parafii.</param>
+    /// <returns>Nowy token JWT (200), kod 400 przy zajętym e-mailu lub nieprawidłowej parafii, 403 przy braku uprawnień, 401 bez autoryzacji lub 404, gdy brak użytkownika.</returns>
     [HttpPut("Edit")]
     public async Task<IActionResult> Edit([FromBody] EditRequest request)
     {
@@ -232,6 +232,21 @@ public class AuthController : ControllerBase
         if (await _context.Users.AnyAsync(u => u.Username == normalizedEmail && u.Id != userId))
         {
             return BadRequest("Ten adres e-mail jest już przypisany do innego konta.");
+        }
+
+        if (request.Parish.HasValue && request.Parish.Value != user.Parish)
+        {
+            if (user.Role == 1)
+            {
+                return Forbid();
+            }
+
+            if (!await _context.Parishes.AnyAsync(p => p.Id == request.Parish.Value))
+            {
+                return BadRequest("Wybrana parafia nie istnieje.");
+            }
+
+            user.Parish = request.Parish.Value;
         }
 
         user.Name = request.Name.Trim();

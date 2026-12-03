@@ -16,4 +16,6 @@ public class EditRequest
     [EmailAddress]
     [MaxLength(200)]
     public required string Email { get; set; }
+
+    public int? Parish { get; set; }
 }
