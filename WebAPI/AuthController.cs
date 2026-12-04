@@ -241,12 +241,15 @@ public class AuthController : ControllerBase
                 return Forbid();
             }
 
-            if (!await _context.Parishes.AnyAsync(p => p.Id == request.Parish.Value))
+            if (request.Parish.Value!=-1 && !await _context.Parishes.AnyAsync(p => p.Id == request.Parish.Value))
             {
                 return BadRequest("Wybrana parafia nie istnieje.");
             }
 
-            user.Parish = request.Parish.Value;
+            if (request.Parish.Value == -1)
+                user.Parish = null;
+            else
+                user.Parish = request.Parish.Value;
         }
 
         user.Name = request.Name.Trim();
