@@ -474,6 +474,7 @@ namespace WebAPI
                 var newParish = new Parish
                 {
                     Name = request.Name.Trim(),
+                    City = string.IsNullOrWhiteSpace(request.City) ? null : request.City.Trim(),
                 };
 
                 _context.Parishes.Add(newParish);
@@ -626,7 +627,7 @@ namespace WebAPI
                     ExternalMemberId = newExMember.Id,
                     ConsentType = "sms_contact_consent",
                     Status = "accepted",
-                    DocumentVersion = "v1.0_2026-03",
+                    DocumentVersion = "v1.1_2026-12-08",
                     IpAddress = clientIp,
                     CreatedAt = DateTime.UtcNow
                 };
@@ -956,6 +957,7 @@ namespace WebAPI
                 {
                     Id = p.Id,
                     Name = p.Name,
+                    City = p.City,
                     RosariesCount = _context.Rosary.Count(r => r.ParishValue == p.Id),
                     MainZelator = _context.Users
                         .Where(u => u.Role == 1 && u.Parish == p.Id)
@@ -968,6 +970,7 @@ namespace WebAPI
             {
                 p.Id,
                 p.Name,
+                p.City,
                 p.RosariesCount,
                 MainZelatorId = p.MainZelator?.Id,
                 MainZelatorName = p.MainZelator?.FullName ?? "Nieprzypisany"
@@ -1002,6 +1005,10 @@ namespace WebAPI
             try
             {
                 parish.Name = request.Name.Trim();
+                if (request.City != null)
+                {
+                    parish.City = string.IsNullOrWhiteSpace(request.City) ? null : request.City.Trim();
+                }
 
                 if (request.ZelatorId.HasValue)
                 {
@@ -1096,7 +1103,7 @@ namespace WebAPI
         /// </summary>
         /// <param name="Name">Nowa nazwa parafii.</param>
         /// <param name="ZelatorId">Opcjonalny identyfikator głównego zelatora (<c>Role == 1</c>) lub <c>0</c>, aby odpiąć przypisanie.</param>
-        public sealed record UpdateParishRequest(string Name, int? ZelatorId);
+        public sealed record UpdateParishRequest(string Name, int? ZelatorId, string? City = null);
 
         /// <summary>
         /// Rekord transportowy (DTO) służący do aktualizacji treści istniejącego rozważania różańcowego.

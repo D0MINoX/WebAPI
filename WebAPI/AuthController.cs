@@ -148,7 +148,7 @@ public class AuthController : ControllerBase
                 UserId = newUser.Id,
                 ConsentType = "terms_and_privacy",
                 Status = "accepted",
-                DocumentVersion = "v1.0_2026-03",
+                DocumentVersion = "v1.1_2026-12-08",
                 IpAddress = clientIp,
                 CreatedAt = DateTime.UtcNow
             };
