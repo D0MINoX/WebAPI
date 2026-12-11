@@ -229,6 +229,17 @@ public class AuthController : ControllerBase
         }
 
         string normalizedEmail = request.Email.Trim();
+        if (string.IsNullOrWhiteSpace(normalizedEmail))
+        {
+            return BadRequest("Login lub adres e-mail jest wymagany.");
+        }
+
+        bool emailChanged = !string.Equals(normalizedEmail, user.Username, StringComparison.OrdinalIgnoreCase);
+        if (user.Role != 0 && emailChanged && !new System.ComponentModel.DataAnnotations.EmailAddressAttribute().IsValid(normalizedEmail))
+        {
+            return BadRequest("Podaj poprawny adres e-mail.");
+        }
+
         if (await _context.Users.AnyAsync(u => u.Username == normalizedEmail && u.Id != userId))
         {
             return BadRequest("Ten adres e-mail jest już przypisany do innego konta.");

@@ -13,7 +13,6 @@ public class EditRequest
     public required string Surname { get; set; }
 
     [Required]
-    [EmailAddress]
     [MaxLength(200)]
     public required string Email { get; set; }
 
