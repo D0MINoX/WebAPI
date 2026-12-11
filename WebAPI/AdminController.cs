@@ -441,10 +441,10 @@ namespace WebAPI
         }
 
         /// <summary>
-        /// Tworzy nową parafię w bazie danych i w jednej transakcji przypisuje jej identyfikator
+        /// Tworzy nową parafię w bazie danych i opcjonalnie w jednej transakcji przypisuje jej identyfikator
         /// do wskazanego głównego zelatora parafialnego (<c>Role == 1</c>). Operacja dostępna wyłącznie dla Administratora (rola 0).
         /// </summary>
-        /// <param name="request">Dane nowej parafii obejmujące jej nazwę oraz identyfikator wybranego głównego zelatora.</param>
+        /// <param name="request">Dane nowej parafii obejmujące jej nazwę, opcjonalną miejscowość oraz opcjonalny identyfikator głównego zelatora.</param>
         /// <returns>Komunikat o powodzeniu operacji (200), kod 400/404 przy błędnych danych lub 500 w razie błędu.</returns>
         [Authorize(Roles = "0")]
         [HttpPost("AddParish")]
@@ -458,17 +458,21 @@ namespace WebAPI
             using var transaction = await _context.Database.BeginTransactionAsync();
             try
             {
-                var zelator = await _context.Users.FindAsync(request.ZelatorsId);
-                if (zelator == null)
+                User? zelator = null;
+                if (request.ZelatorsId.HasValue && request.ZelatorsId.Value > 0)
                 {
-                    await transaction.RollbackAsync();
-                    return NotFound("Nie znaleziono użytkownika o podanym Id Zelatora.");
-                }
+                    zelator = await _context.Users.FindAsync(request.ZelatorsId.Value);
+                    if (zelator == null)
+                    {
+                        await transaction.RollbackAsync();
+                        return NotFound("Nie znaleziono użytkownika o podanym Id Zelatora.");
+                    }
 
-                if (zelator.Role != 1)
-                {
-                    await transaction.RollbackAsync();
-                    return BadRequest("Wskazany użytkownik nie posiada roli Głównego Zelatora (Moderatora parafialnego).");
+                    if (zelator.Role != 1)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest("Wskazany użytkownik nie posiada roli Głównego Zelatora (Moderatora parafialnego).");
+                    }
                 }
 
                 var newParish = new Parish
@@ -480,8 +484,11 @@ namespace WebAPI
                 _context.Parishes.Add(newParish);
                 await _context.SaveChangesAsync();
 
-                zelator.Parish = newParish.Id;
-                await _context.SaveChangesAsync();
+                if (zelator != null)
+                {
+                    zelator.Parish = newParish.Id;
+                    await _context.SaveChangesAsync();
+                }
 
                 await transaction.CommitAsync();
                 return Ok(new { message = "Utworzono parafię" });
