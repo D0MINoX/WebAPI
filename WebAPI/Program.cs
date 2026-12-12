@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using System.Net;
 using System.Security.Claims;
 using System.Text;
 using System.Threading.RateLimiting;
@@ -28,6 +29,7 @@ builder.Services.AddSwaggerGen(options =>
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardLimit = 2;
 });
 
 // Pobranie ustawień i klucza podpisującego tokeny JWT
@@ -122,9 +124,20 @@ builder.Services.AddRateLimiter(options =>
             cancellationToken);
     };
 
+    static string GetClientIp(HttpContext httpContext)
+    {
+        string? cfIp = httpContext.Request.Headers["CF-Connecting-IP"].FirstOrDefault()?.Trim();
+        if (!string.IsNullOrEmpty(cfIp) && IPAddress.TryParse(cfIp, out var parsedIp))
+        {
+            return parsedIp.ToString();
+        }
+
+        return httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+    }
+
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
     {
-        string clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        string clientIp = GetClientIp(httpContext);
         return RateLimitPartition.GetFixedWindowLimiter(clientIp, _ => new FixedWindowRateLimiterOptions
         {
             PermitLimit = 120,
@@ -135,7 +148,7 @@ builder.Services.AddRateLimiter(options =>
 
     options.AddPolicy("auth", httpContext =>
     {
-        string clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        string clientIp = GetClientIp(httpContext);
         return RateLimitPartition.GetFixedWindowLimiter($"auth:{clientIp}", _ => new FixedWindowRateLimiterOptions
         {
             PermitLimit = 15,
@@ -146,7 +159,7 @@ builder.Services.AddRateLimiter(options =>
 
     options.AddPolicy("public_submit", httpContext =>
     {
-        string clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        string clientIp = GetClientIp(httpContext);
         return RateLimitPartition.GetFixedWindowLimiter($"submit:{clientIp}", _ => new FixedWindowRateLimiterOptions
         {
             PermitLimit = 5,

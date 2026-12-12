@@ -69,6 +69,16 @@ namespace WebAPI.Data
                 .WithMany(r => r.UsersRosary)
                 .HasForeignKey(ur => ur.RosaryId)
                 .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<ErrorReport>(entity =>
+            {
+                entity.Property(e => e.ErrorMessage)
+                    .HasColumnType("longtext");
+                entity.Property(e => e.UserPhone)
+                    .HasMaxLength(32);
+                entity.Property(e => e.Status)
+                    .HasMaxLength(32);
+            });
         }
     }
 }
