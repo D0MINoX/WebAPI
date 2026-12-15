@@ -206,7 +206,10 @@ namespace WebAPI
                 .Select(ur => new
                 {
                     Id = ur.Id,
-                    Name = ur.Name
+                    Name = ur.Name,
+                    ParishId = ur.ParishValue,
+                    ParishName = ur.Parish != null ? ur.Parish.Name : null,
+                    ParishCity = ur.Parish != null ? ur.Parish.City : null
                 })
                 .ToListAsync();
 
