@@ -141,7 +141,7 @@ namespace WebAPI
                 {
                     r.Id,
                     r.Name,
-                    MemberCount = _context.UsersRosary.Count(ur => ur.RosaryId == r.Id && ur.isAuthorized && ur.User.Role >= 2)
+                    MemberCount = _context.UsersRosary.Count(ur => ur.RosaryId == r.Id && ur.isAuthorized && ur.User.Role >= 1)
                         + _context.ExternalMembers.Count(em => em.RosaryId == r.Id),
                     IsPending = actorId.HasValue && _context.UsersRosary.Any(ur => ur.RosaryId == r.Id && ur.UserId == actorId.Value && !ur.isAuthorized),
                     IsMember = actorId.HasValue && _context.UsersRosary.Any(ur => ur.RosaryId == r.Id && ur.UserId == actorId.Value && ur.isAuthorized)
@@ -254,7 +254,7 @@ namespace WebAPI
             }
 
             int authorizedMembersCount = await _context.UsersRosary
-                .CountAsync(ur => ur.RosaryId == request.RosaryId && ur.isAuthorized && ur.User.Role >= 2);
+                .CountAsync(ur => ur.RosaryId == request.RosaryId && ur.isAuthorized && ur.User.Role >= 1);
             int externalMembersCount = await _context.ExternalMembers
                 .CountAsync(em => em.RosaryId == request.RosaryId);
 

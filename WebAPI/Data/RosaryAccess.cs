@@ -37,12 +37,13 @@ namespace WebAPI.Data
                     .Select(u => u.Parish)
                     .SingleOrDefaultAsync();
 
-                if (!actorParish.HasValue)
+                if (actorParish.HasValue && await db.Rosary.AnyAsync(r => r.Id == rosaryId && r.ParishValue == actorParish.Value))
                 {
-                    return false;
+                    return true;
                 }
 
-                return await db.Rosary.AnyAsync(r => r.Id == rosaryId && r.ParishValue == actorParish.Value);
+                return await db.UsersRosary.AnyAsync(membership =>
+                    membership.RosaryId == rosaryId && membership.UserId == userId && membership.isAuthorized);
             }
 
             return await db.UsersRosary.AnyAsync(membership =>

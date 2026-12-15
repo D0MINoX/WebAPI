@@ -115,10 +115,10 @@ namespace WebAPI
         }
 
         /// <summary>
-        /// Pobiera listę użytkowników posiadających rolę zelatora róży (<c>Role == 2</c>) w zakresie uprawnień wywołującego
-        /// (wszyscy zelatorzy dla administratora, zelatorzy własnej parafii lub bez przypisanej parafii dla moderatora parafialnego).
+        /// Pobiera listę użytkowników uprawnionych do pełnienia roli zelatora róży (<c>Role == 1</c> – Główny Zelator lub <c>Role == 2</c> – Zelator)
+        /// w zakresie uprawnień wywołującego (wszyscy dla administratora, z własnej parafii lub bez przypisanej parafii dla głównego zelatora).
         /// </summary>
-        /// <returns>Kolekcja zelatorów zawierająca ich identyfikatory, imiona i nazwiska (200) lub kod 401/404.</returns>
+        /// <returns>Kolekcja kandydatów na zelatora zawierająca ich identyfikatory, imiona, nazwiska oraz rolę (200) lub kod 401/404.</returns>
         [Authorize(Roles = "0,1")]
         [HttpGet("zelatorsShow")]
         public async Task<IActionResult> ZelatorsShow()
@@ -128,7 +128,7 @@ namespace WebAPI
                 return Unauthorized();
             }
 
-            IQueryable<User> query = _context.Users.Where(ur => ur.Role == 2);
+            IQueryable<User> query = _context.Users.Where(ur => ur.Role == 1 || ur.Role == 2);
             if (actorRole == 1)
             {
                 int? actorParish = await _context.Users
@@ -145,11 +145,15 @@ namespace WebAPI
             }
 
             var names = await query
+                .OrderBy(ur => ur.Role)
+                .ThenBy(ur => ur.Surname)
+                .ThenBy(ur => ur.Name)
                 .Select(ur => new
                 {
                     UserId = ur.Id,
                     UserName = ur.Name,
                     UserSurname = ur.Surname,
+                    UserRole = ur.Role
                 })
                 .ToListAsync();
 
@@ -189,10 +193,10 @@ namespace WebAPI
                 return NotFound("Nie znaleziono takiego powiązania.");
             }
 
-            if (!membership.isAuthorized && (membership.User == null || membership.User.Role >= 2))
+            if (!membership.isAuthorized && (membership.User == null || membership.User.Role >= 1))
             {
                 int authorizedMembersCount = await _context.UsersRosary
-                    .CountAsync(ur => ur.RosaryId == rosaryId && ur.isAuthorized && ur.User.Role >= 2);
+                    .CountAsync(ur => ur.RosaryId == rosaryId && ur.isAuthorized && ur.User.Role >= 1);
                 int externalMembersCount = await _context.ExternalMembers
                     .CountAsync(em => em.RosaryId == rosaryId);
 
@@ -289,12 +293,12 @@ namespace WebAPI
             }
 
             User? assignedZelator = null;
-            if (request.ZelatorsId > 0)
+            if (request.ZelatorsId.HasValue && request.ZelatorsId.Value > 0)
             {
-                assignedZelator = await _context.Users.FindAsync(request.ZelatorsId);
-                if (assignedZelator == null || assignedZelator.Role != 2)
+                assignedZelator = await _context.Users.FindAsync(request.ZelatorsId.Value);
+                if (assignedZelator == null || (assignedZelator.Role != 1 && assignedZelator.Role != 2))
                 {
-                    return BadRequest("Wskazany opiekun musi być istniejącym użytkownikiem z rolą Zelatora.");
+                    return BadRequest("Wskazany opiekun musi być istniejącym użytkownikiem z rolą Zelatora lub Głównego Zelatora.");
                 }
 
                 if (actorRole == 1 && assignedZelator.Parish.HasValue && assignedZelator.Parish.Value != request.Parish)
@@ -315,29 +319,23 @@ namespace WebAPI
                 _context.Rosary.Add(newRosary);
                 await _context.SaveChangesAsync();
 
-                if (assignedZelator != null && !assignedZelator.Parish.HasValue)
+                if (assignedZelator != null)
                 {
-                    assignedZelator.Parish = request.Parish;
+                    if (!assignedZelator.Parish.HasValue)
+                    {
+                        assignedZelator.Parish = request.Parish;
+                    }
+
+                    _context.UsersRosary.Add(new UsersRosary
+                    {
+                        RosaryId = newRosary.Id,
+                        UserId = assignedZelator.Id,
+                        isAuthorized = true
+                    });
+
+                    await _context.SaveChangesAsync();
                 }
 
-                var userIdsToAdd = await _context.Users
-                    .Where(u => u.Role == 0
-                        || (u.Role == 1 && u.Parish == request.Parish)
-                        || (assignedZelator != null && u.Id == assignedZelator.Id))
-                    .Select(u => u.Id)
-                    .Distinct()
-                    .ToListAsync();
-
-                var links = userIdsToAdd.Select(userId => new UsersRosary
-                {
-                    RosaryId = newRosary.Id,
-                    UserId = userId,
-                    isAuthorized = true
-                }).ToList();
-
-                _context.UsersRosary.AddRange(links);
-
-                await _context.SaveChangesAsync();
                 await transaction.CommitAsync();
                 return Ok(new { message = "Utworzono różę" });
             }
@@ -392,7 +390,7 @@ namespace WebAPI
                 return Unauthorized();
             }
 
-            var users = await ManagedUsers(actorRole, actorId)
+            var rawUsers = await ManagedUsers(actorRole, actorId)
                 .Where(ur => ur.Role >= UserRole)
                 .Select(ur => new
                 {
@@ -401,14 +399,38 @@ namespace WebAPI
                     UserSurname = ur.Surname,
                     UserEmail = ur.Username,
                     UserRole = ur.Role,
-                    UserCanSendSMS = ur.canSendSMS
+                    UserCanSendSMS = ur.canSendSMS,
+                    ParishName = ur.Parish.HasValue
+                        ? _context.Parishes
+                            .Where(p => p.Id == ur.Parish.Value)
+                            .Select(p => p.Name)
+                            .FirstOrDefault()
+                        : null,
+                    RosaryNames = ur.UserRosaries
+                        .Where(m => m.isAuthorized)
+                        .Select(m => m.Rosary.Name)
+                        .ToList()
                 })
                 .ToListAsync();
 
-            if (users == null || !users.Any())
+            if (rawUsers == null || !rawUsers.Any())
             {
                 return NotFound("API: nie znaleziono");
             }
+
+            var users = rawUsers.Select(u => new
+            {
+                u.UserId,
+                u.UserName,
+                u.UserSurname,
+                u.UserEmail,
+                u.UserRole,
+                u.UserCanSendSMS,
+                u.ParishName,
+                RosaryName = u.UserRole == 0 || u.RosaryNames.Count == 0
+                    ? null
+                    : string.Join(", ", u.RosaryNames)
+            }).ToList();
 
             return Ok(users);
         }
@@ -776,12 +798,13 @@ namespace WebAPI
             }
 
             var zelator = await _context.UsersRosary
-                .Where(ur => ur.RosaryId == rosaryId && ur.isAuthorized && ur.User.Role == 2)
+                .Where(ur => ur.RosaryId == rosaryId && ur.isAuthorized && (ur.User.Role == 2 || ur.User.Role == 1))
+                .OrderByDescending(ur => ur.User.Role)
                 .Select(ur => new { ur.User.Id, FullName = ur.User.Name + " " + ur.User.Surname })
                 .FirstOrDefaultAsync();
 
             int authorizedMembers = await _context.UsersRosary
-                .CountAsync(ur => ur.RosaryId == rosaryId && ur.isAuthorized && ur.User.Role >= 2);
+                .CountAsync(ur => ur.RosaryId == rosaryId && ur.isAuthorized && ur.User.Role >= 1);
             int externalMembers = await _context.ExternalMembers
                 .CountAsync(em => em.RosaryId == rosaryId);
 
@@ -829,17 +852,12 @@ namespace WebAPI
             {
                 rosary.Name = request.Name.Trim();
 
-                if (request.ZelatorId.HasValue && request.ZelatorId.Value > 0)
+                if (request.ZelatorId.HasValue)
                 {
-                    bool zelatorExists = await _context.Users.AnyAsync(u => u.Id == request.ZelatorId.Value && u.Role == 2);
-                    if (!zelatorExists)
-                    {
-                        await transaction.RollbackAsync();
-                        return BadRequest("Wybrany użytkownik nie posiada roli zelatora róży.");
-                    }
-
                     var oldZelatorLinks = await _context.UsersRosary
-                        .Where(ur => ur.RosaryId == rosaryId && ur.User.Role == 2 && ur.UserId != request.ZelatorId.Value)
+                        .Where(ur => ur.RosaryId == rosaryId
+                            && (ur.User.Role == 1 || ur.User.Role == 2)
+                            && ur.UserId != request.ZelatorId.Value)
                         .ToListAsync();
 
                     if (oldZelatorLinks.Count > 0)
@@ -847,21 +865,37 @@ namespace WebAPI
                         _context.UsersRosary.RemoveRange(oldZelatorLinks);
                     }
 
-                    var newZelatorLink = await _context.UsersRosary
-                        .FirstOrDefaultAsync(ur => ur.RosaryId == rosaryId && ur.UserId == request.ZelatorId.Value);
-
-                    if (newZelatorLink == null)
+                    if (request.ZelatorId.Value > 0)
                     {
-                        _context.UsersRosary.Add(new UsersRosary
+                        var newZelator = await _context.Users
+                            .FirstOrDefaultAsync(u => u.Id == request.ZelatorId.Value && (u.Role == 1 || u.Role == 2));
+                        if (newZelator == null)
                         {
-                            RosaryId = rosaryId,
-                            UserId = request.ZelatorId.Value,
-                            isAuthorized = true
-                        });
-                    }
-                    else
-                    {
-                        newZelatorLink.isAuthorized = true;
+                            await transaction.RollbackAsync();
+                            return BadRequest("Wybrany użytkownik nie posiada roli zelatora ani głównego zelatora.");
+                        }
+
+                        if (!newZelator.Parish.HasValue)
+                        {
+                            newZelator.Parish = rosary.ParishValue;
+                        }
+
+                        var newZelatorLink = await _context.UsersRosary
+                            .FirstOrDefaultAsync(ur => ur.RosaryId == rosaryId && ur.UserId == request.ZelatorId.Value);
+
+                        if (newZelatorLink == null)
+                        {
+                            _context.UsersRosary.Add(new UsersRosary
+                            {
+                                RosaryId = rosaryId,
+                                UserId = request.ZelatorId.Value,
+                                isAuthorized = true
+                            });
+                        }
+                        else
+                        {
+                            newZelatorLink.isAuthorized = true;
+                        }
                     }
                 }
 
