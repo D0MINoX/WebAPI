@@ -38,7 +38,8 @@ namespace WebAPI
                 .Select(ur => new
                 {
                     Id = ur.Id,
-                    Name = ur.Name
+                    Name = ur.Name,
+                    City = ur.City
                 })
                 .ToListAsync();
 
@@ -87,7 +88,8 @@ namespace WebAPI
                 .Select(ur => new
                 {
                     Id = ur.Id,
-                    Name = ur.Name
+                    Name = ur.Name,
+                    City = ur.City
                 })
                 .FirstOrDefaultAsync();
 

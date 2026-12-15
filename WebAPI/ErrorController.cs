@@ -149,7 +149,6 @@ namespace WebAPI.Controllers
             public string? UserPhone { get; set; }
 
             [Required]
-            [MaxLength(4000)]
             public required string ErrorMessage { get; set; }
         }
     }

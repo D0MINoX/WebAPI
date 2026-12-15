@@ -141,7 +141,7 @@ namespace WebAPI
                 {
                     r.Id,
                     r.Name,
-                    MemberCount = _context.UsersRosary.Count(ur => ur.RosaryId == r.Id && ur.isAuthorized && ur.User.Role >= 2)
+                    MemberCount = _context.UsersRosary.Count(ur => ur.RosaryId == r.Id && ur.isAuthorized && ur.User.Role >= 1)
                         + _context.ExternalMembers.Count(em => em.RosaryId == r.Id),
                     IsPending = actorId.HasValue && _context.UsersRosary.Any(ur => ur.RosaryId == r.Id && ur.UserId == actorId.Value && !ur.isAuthorized),
                     IsMember = actorId.HasValue && _context.UsersRosary.Any(ur => ur.RosaryId == r.Id && ur.UserId == actorId.Value && ur.isAuthorized)
@@ -206,7 +206,10 @@ namespace WebAPI
                 .Select(ur => new
                 {
                     Id = ur.Id,
-                    Name = ur.Name
+                    Name = ur.Name,
+                    ParishId = ur.ParishValue,
+                    ParishName = ur.Parish != null ? ur.Parish.Name : null,
+                    ParishCity = ur.Parish != null ? ur.Parish.City : null
                 })
                 .ToListAsync();
 
@@ -254,7 +257,7 @@ namespace WebAPI
             }
 
             int authorizedMembersCount = await _context.UsersRosary
-                .CountAsync(ur => ur.RosaryId == request.RosaryId && ur.isAuthorized && ur.User.Role >= 2);
+                .CountAsync(ur => ur.RosaryId == request.RosaryId && ur.isAuthorized && ur.User.Role >= 1);
             int externalMembersCount = await _context.ExternalMembers
                 .CountAsync(em => em.RosaryId == request.RosaryId);
 
@@ -278,7 +281,14 @@ namespace WebAPI
 
             user.Parish = rosary.ParishValue;
             _context.UsersRosary.Add(newRosaryConn);
-            await _context.SaveChangesAsync();
+            try
+            {
+                await _context.SaveChangesAsync();
+            }
+            catch (DbUpdateException)
+            {
+                return BadRequest("Twoje zgłoszenie o dostęp do komunikatów z tej róży już oczekuje na zatwierdzenie przez Zelatora.");
+            }
 
             return Ok(new { message = "Wysłano zgłoszenie o dostęp do komunikatów z róży." });
         }

@@ -148,7 +148,7 @@ public class AuthController : ControllerBase
                 UserId = newUser.Id,
                 ConsentType = "terms_and_privacy",
                 Status = "accepted",
-                DocumentVersion = "v1.0_2026-03",
+                DocumentVersion = "v1.1_2026-12-08",
                 IpAddress = clientIp,
                 CreatedAt = DateTime.UtcNow
             };
@@ -229,6 +229,17 @@ public class AuthController : ControllerBase
         }
 
         string normalizedEmail = request.Email.Trim();
+        if (string.IsNullOrWhiteSpace(normalizedEmail))
+        {
+            return BadRequest("Login lub adres e-mail jest wymagany.");
+        }
+
+        bool emailChanged = !string.Equals(normalizedEmail, user.Username, StringComparison.OrdinalIgnoreCase);
+        if (user.Role != 0 && emailChanged && !new System.ComponentModel.DataAnnotations.EmailAddressAttribute().IsValid(normalizedEmail))
+        {
+            return BadRequest("Podaj poprawny adres e-mail.");
+        }
+
         if (await _context.Users.AnyAsync(u => u.Username == normalizedEmail && u.Id != userId))
         {
             return BadRequest("Ten adres e-mail jest już przypisany do innego konta.");
@@ -241,12 +252,15 @@ public class AuthController : ControllerBase
                 return Forbid();
             }
 
-            if (!await _context.Parishes.AnyAsync(p => p.Id == request.Parish.Value))
+            if (request.Parish.Value!=-1 && !await _context.Parishes.AnyAsync(p => p.Id == request.Parish.Value))
             {
                 return BadRequest("Wybrana parafia nie istnieje.");
             }
 
-            user.Parish = request.Parish.Value;
+            if (request.Parish.Value == -1)
+                user.Parish = null;
+            else
+                user.Parish = request.Parish.Value;
         }
 
         user.Name = request.Name.Trim();
