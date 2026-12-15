@@ -149,6 +149,99 @@ namespace WebAPI
         }
 
         /// <summary>
+        /// Strumieniuje z katalogu audio na serwerze nagranie MP3 dziesiątki różańca (<c>dziesiatka.mp3</c>).
+        /// Obsługuje ETag, Last-Modified oraz żądania zakresowe HTTP (<c>Range</c>).
+        /// </summary>
+        [AllowAnonymous]
+        [HttpGet("audio/rosary-decade")]
+        public IActionResult GetRosaryDecadeAudio()
+        {
+            string filePath = Path.Combine(ResolveAudioRoot(), "dziesiatka.mp3");
+            if (!System.IO.File.Exists(filePath))
+            {
+                return NotFound("Brak nagrania dziesiątki różańca na serwerze.");
+            }
+
+            var fileInfo = new FileInfo(filePath);
+            var lastModified = new DateTimeOffset(fileInfo.LastWriteTimeUtc, TimeSpan.Zero);
+            var entityTag = new Microsoft.Net.Http.Headers.EntityTagHeaderValue(
+                $"\"{fileInfo.Length:x}-{fileInfo.LastWriteTimeUtc.Ticks:x}\"");
+
+            Response.Headers.CacheControl = "public, max-age=3600, must-revalidate";
+            return PhysicalFile(
+                filePath,
+                "audio/mpeg",
+                lastModified: lastModified,
+                entityTag: entityTag,
+                enableRangeProcessing: true);
+        }
+
+        /// <summary>
+        /// Umożliwia administratorowi wgranie lub podmianę pliku <c>dziesiatka.mp3</c> w głównym katalogu audio serwera.
+        /// </summary>
+        [Authorize(Roles = "0")]
+        [HttpPost("audio/rosary-decade/upload")]
+        [RequestSizeLimit(MaxAudioFileBytes + 1_048_576)]
+        [RequestFormLimits(MultipartBodyLengthLimit = MaxAudioFileBytes + 1_048_576)]
+        public async Task<IActionResult> UploadRosaryDecadeAudio(IFormFile? file)
+        {
+            if (file == null || file.Length == 0)
+            {
+                return BadRequest("Nie przesłano pliku audio.");
+            }
+
+            if (file.Length < MinAudioFileBytes || file.Length > MaxAudioFileBytes)
+            {
+                return BadRequest("Rozmiar pliku audio musi mieścić się w przedziale od 1 KB do 50 MB.");
+            }
+
+            string extension = Path.GetExtension(file.FileName);
+            if (!string.Equals(extension, ".mp3", StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Obsługiwane są wyłącznie pliki w formacie .mp3.");
+            }
+
+            string audioRoot = ResolveAudioRoot();
+            Directory.CreateDirectory(audioRoot);
+
+            string targetPath = Path.Combine(audioRoot, "dziesiatka.mp3");
+            string tempPath = Path.Combine(audioRoot, $".dziesiatka.{Guid.NewGuid():N}.tmp");
+
+            try
+            {
+                await using (var uploadStream = file.OpenReadStream())
+                {
+                    if (!await HasValidMp3HeaderAsync(uploadStream))
+                    {
+                        return BadRequest("Przesłany plik nie posiada poprawnego nagłówka MP3.");
+                    }
+
+                    await using var targetStream = System.IO.File.Create(tempPath);
+                    await uploadStream.CopyToAsync(targetStream);
+                }
+
+                System.IO.File.Move(tempPath, targetPath, overwrite: true);
+                var info = new FileInfo(targetPath);
+                return Ok(new
+                {
+                    FileName = "dziesiatka.mp3",
+                    SizeBytes = info.Length,
+                    LastModifiedUtc = info.LastWriteTimeUtc
+                });
+            }
+            catch (Exception ex)
+            {
+                if (System.IO.File.Exists(tempPath))
+                {
+                    try { System.IO.File.Delete(tempPath); } catch { }
+                }
+
+                _logger.LogError(ex, "Błąd zapisu pliku dziesiatka.mp3");
+                return StatusCode(500, "Nie udało się zapisać pliku dziesiatka.mp3 na serwerze.");
+            }
+        }
+
+        /// <summary>
         /// Zwraca zestawienie dostępności plików MP3 dla wszystkich 32 dni (0–31) wskazanej tajemnicy różańcowej na serwerze.
         /// Wykorzystywane przez panel administracyjny do podglądu obecnych nagrań, ich rozmiaru oraz daty ostatniej aktualizacji.
         /// </summary>

@@ -24,9 +24,11 @@ namespace WebAPI.Data
         public DbSet<UsersRosary> UsersRosary { get; set; }
         public DbSet<RosaryMessages> RosaryMessages { get; set; }
         public DbSet<Parish> Parishes { get; set; }
+        public DbSet<PapalIntention> PapalIntentions { get; set; }
         public DbSet<ExternalMember> ExternalMembers { get; set; }
         public DbSet<UserConsent> UserConsents { get; set; }
         public DbSet<ErrorReport> ErrorReports { get; set; }
+        public DbSet<UserDeviceToken> UserDeviceTokens { get; set; }
 
         /// <summary>
         /// Konfiguruje mapowanie encji na tabele bazy danych MySQL, klucze obce w tabeli łączącej <c>UsersRosary</c>
@@ -70,6 +72,19 @@ namespace WebAPI.Data
                 .HasForeignKey(ur => ur.RosaryId)
                 .OnDelete(DeleteBehavior.Cascade);
 
+            modelBuilder.Entity<Parish>(entity =>
+            {
+                entity.Property(p => p.Intentions)
+                    .HasColumnType("longtext");
+            });
+
+            modelBuilder.Entity<PapalIntention>(entity =>
+            {
+                entity.ToTable("PapalIntentions");
+                entity.Property(p => p.Content)
+                    .HasColumnType("longtext");
+            });
+
             modelBuilder.Entity<ErrorReport>(entity =>
             {
                 entity.Property(e => e.ErrorMessage)
@@ -78,6 +93,21 @@ namespace WebAPI.Data
                     .HasMaxLength(32);
                 entity.Property(e => e.Status)
                     .HasMaxLength(32);
+            });
+
+            modelBuilder.Entity<UserDeviceToken>(entity =>
+            {
+                entity.ToTable("UserDeviceTokens");
+                entity.Property(t => t.Token)
+                    .HasMaxLength(512);
+                entity.Property(t => t.Platform)
+                    .HasMaxLength(32);
+                entity.HasIndex(t => t.Token)
+                    .IsUnique();
+                entity.HasOne(t => t.User)
+                    .WithMany()
+                    .HasForeignKey(t => t.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
             });
         }
     }

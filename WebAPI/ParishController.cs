@@ -100,5 +100,160 @@ namespace WebAPI
 
             return Ok(parish);
         }
+
+        public class UpdateParishIntentionsRequest
+        {
+            public string? Content { get; set; }
+        }
+
+        /// <summary>
+        /// Pobiera treść intencji parafialnych (HTML) dla wskazanej parafii.
+        /// Administrator może odczytać dowolną parafię, pozostali użytkownicy wyłącznie własną przypisaną parafię.
+        /// </summary>
+        [Authorize]
+        [HttpGet("intentions/{parishId}")]
+        public async Task<IActionResult> GetParishIntentions(int parishId)
+        {
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int actorId))
+            {
+                return Unauthorized();
+            }
+
+            bool isAdmin = User.IsInRole("0");
+            if (!isAdmin)
+            {
+                var actorParish = await _context.Users
+                    .Where(u => u.Id == actorId)
+                    .Select(u => u.Parish)
+                    .FirstOrDefaultAsync();
+
+                if (actorParish == null || actorParish.Value != parishId)
+                {
+                    return Forbid();
+                }
+            }
+
+            var parish = await _context.Parishes
+                .Where(p => p.Id == parishId)
+                .Select(p => new
+                {
+                    ParishId = p.Id,
+                    ParishName = p.Name,
+                    Content = p.Intentions ?? string.Empty
+                })
+                .FirstOrDefaultAsync();
+
+            if (parish == null)
+            {
+                return NotFound("Nie znaleziono parafii.");
+            }
+
+            return Ok(parish);
+        }
+
+        /// <summary>
+        /// Zapisuje treść intencji parafialnych (HTML) dla wskazanej parafii.
+        /// Dostępne wyłącznie dla administratora (dowolna parafia) oraz głównego zelatora (wyłącznie własna parafia).
+        /// </summary>
+        [Authorize(Roles = "0,1")]
+        [HttpPut("intentions/{parishId}")]
+        public async Task<IActionResult> UpdateParishIntentions(int parishId, [FromBody] UpdateParishIntentionsRequest request)
+        {
+            if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int actorId))
+            {
+                return Unauthorized();
+            }
+
+            bool isAdmin = User.IsInRole("0");
+            if (!isAdmin)
+            {
+                var actorParish = await _context.Users
+                    .Where(u => u.Id == actorId)
+                    .Select(u => u.Parish)
+                    .FirstOrDefaultAsync();
+
+                if (actorParish == null || actorParish.Value != parishId)
+                {
+                    return Forbid();
+                }
+            }
+
+            var parish = await _context.Parishes.FirstOrDefaultAsync(p => p.Id == parishId);
+            if (parish == null)
+            {
+                return NotFound("Nie znaleziono parafii.");
+            }
+
+            string normalized = request?.Content?.Trim() ?? string.Empty;
+            if (normalized == "<p><br></p>")
+            {
+                normalized = string.Empty;
+            }
+
+            parish.Intentions = normalized;
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                ParishId = parish.Id,
+                ParishName = parish.Name,
+                Content = parish.Intentions
+            });
+        }
+
+        /// <summary>
+        /// Pobiera globalną treść intencji papieskich (HTML) widoczną dla każdego użytkownika aplikacji.
+        /// </summary>
+        [AllowAnonymous]
+        [HttpGet("papal-intentions")]
+        public async Task<IActionResult> GetPapalIntentions()
+        {
+            var entry = await _context.PapalIntentions
+                .AsNoTracking()
+                .FirstOrDefaultAsync(p => p.Id == 1);
+
+            return Ok(new
+            {
+                Content = entry?.Content ?? string.Empty
+            });
+        }
+
+        /// <summary>
+        /// Zapisuje globalną treść intencji papieskich (HTML). Dostępne wyłącznie dla administratora (rola 0).
+        /// </summary>
+        [Authorize(Roles = "0")]
+        [HttpPut("papal-intentions")]
+        public async Task<IActionResult> UpdatePapalIntentions([FromBody] UpdateParishIntentionsRequest request)
+        {
+            string normalized = request?.Content?.Trim() ?? string.Empty;
+            if (normalized == "<p><br></p>")
+            {
+                normalized = string.Empty;
+            }
+
+            var entry = await _context.PapalIntentions.FirstOrDefaultAsync(p => p.Id == 1);
+            if (entry == null)
+            {
+                entry = new WebAPI.Models.PapalIntention
+                {
+                    Id = 1,
+                    Content = normalized,
+                    UpdatedAt = DateTime.UtcNow
+                };
+                _context.PapalIntentions.Add(entry);
+            }
+            else
+            {
+                entry.Content = normalized;
+                entry.UpdatedAt = DateTime.UtcNow;
+            }
+
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                Content = entry.Content
+            });
+        }
     }
 }

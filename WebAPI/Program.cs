@@ -9,6 +9,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Threading.RateLimiting;
 using WebAPI.Data;
+using WebAPI.Services;
 
 // Konfiguracja hosta i kolejki gniazd sieciowych Kestrel
 var builder = WebApplication.CreateBuilder(args);
@@ -19,6 +20,7 @@ builder.WebHost.UseSockets(options =>
 
 // Rejestracja kontrolerów oraz dokumentacji Swagger
 builder.Services.AddControllers();
+builder.Services.AddSingleton<PushNotificationService>();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
@@ -229,5 +231,55 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();
+
+// Bezpieczne, idempotentne dodanie kolumny Intentions w tabeli Parishes, jeśli jeszcze nie istnieje.
+try
+{
+    using var scope = app.Services.CreateScope();
+    var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+    using var conn = db.Database.GetDbConnection();
+    await conn.OpenAsync();
+    using var checkCmd = conn.CreateCommand();
+    checkCmd.CommandText = @"
+        SELECT COUNT(*)
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'Parishes'
+          AND COLUMN_NAME = 'Intentions';";
+    var existsObj = await checkCmd.ExecuteScalarAsync();
+    if (Convert.ToInt32(existsObj) == 0)
+    {
+        using var alterCmd = conn.CreateCommand();
+        alterCmd.CommandText = "ALTER TABLE Parishes ADD COLUMN Intentions LONGTEXT NULL;";
+        await alterCmd.ExecuteNonQueryAsync();
+    }
+
+    using var papalTableCmd = conn.CreateCommand();
+    papalTableCmd.CommandText = @"
+        CREATE TABLE IF NOT EXISTS PapalIntentions (
+            Id INT PRIMARY KEY,
+            Content LONGTEXT NULL,
+            UpdatedAt DATETIME NULL
+        );";
+    await papalTableCmd.ExecuteNonQueryAsync();
+
+    using var tokensTableCmd = conn.CreateCommand();
+    tokensTableCmd.CommandText = @"
+        CREATE TABLE IF NOT EXISTS UserDeviceTokens (
+            Id INT AUTO_INCREMENT PRIMARY KEY,
+            UserId INT NOT NULL,
+            Token VARCHAR(512) NOT NULL,
+            Platform VARCHAR(32) NOT NULL,
+            UpdatedAt DATETIME NOT NULL,
+            UNIQUE KEY UX_UserDeviceTokens_Token (Token),
+            KEY IX_UserDeviceTokens_UserId (UserId),
+            CONSTRAINT FK_UserDeviceTokens_Users FOREIGN KEY (UserId) REFERENCES Users(Id) ON DELETE CASCADE
+        );";
+    await tokensTableCmd.ExecuteNonQueryAsync();
+}
+catch (Exception ex)
+{
+    app.Logger.LogWarning(ex, "Nie udało się automatycznie zweryfikować schematu intencji w bazie danych.");
+}
 
 app.Run();
