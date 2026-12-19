@@ -104,16 +104,61 @@ namespace WebAPI
         public class UpdateParishIntentionsRequest
         {
             public string? Content { get; set; }
+            public int? Month { get; set; }
+        }
+
+        private static int GetCurrentPolishMonth()
+        {
+            foreach (var tzId in new[] { "Europe/Warsaw", "Central European Standard Time" })
+            {
+                try
+                {
+                    var tz = TimeZoneInfo.FindSystemTimeZoneById(tzId);
+                    return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz).Month;
+                }
+                catch (TimeZoneNotFoundException)
+                {
+                }
+                catch (InvalidTimeZoneException)
+                {
+                }
+            }
+
+            return DateTime.UtcNow.Month;
+        }
+
+        private static bool TryResolveMonth(int? requestedMonth, out int resolvedMonth)
+        {
+            if (!requestedMonth.HasValue)
+            {
+                resolvedMonth = GetCurrentPolishMonth();
+                return true;
+            }
+
+            if (requestedMonth.Value < 1 || requestedMonth.Value > 12)
+            {
+                resolvedMonth = 0;
+                return false;
+            }
+
+            resolvedMonth = requestedMonth.Value;
+            return true;
         }
 
         /// <summary>
-        /// Pobiera treść intencji parafialnych (HTML) dla wskazanej parafii.
+        /// Pobiera treść intencji parafialnych (HTML) dla wskazanej parafii i wybranego miesiąca (1–12).
+        /// Gdy parametr <paramref name="month"/> nie jest podany, API automatycznie zwraca intencję dla bieżącego miesiąca.
         /// Administrator może odczytać dowolną parafię, pozostali użytkownicy wyłącznie własną przypisaną parafię.
         /// </summary>
         [Authorize]
         [HttpGet("intentions/{parishId}")]
-        public async Task<IActionResult> GetParishIntentions(int parishId)
+        public async Task<IActionResult> GetParishIntentions(int parishId, [FromQuery] int? month = null)
         {
+            if (!TryResolveMonth(month, out int resolvedMonth))
+            {
+                return BadRequest("Nieprawidłowy miesiąc (dozwolone wartości 1–12).");
+            }
+
             if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int actorId))
             {
                 return Unauthorized();
@@ -134,13 +179,9 @@ namespace WebAPI
             }
 
             var parish = await _context.Parishes
+                .AsNoTracking()
                 .Where(p => p.Id == parishId)
-                .Select(p => new
-                {
-                    ParishId = p.Id,
-                    ParishName = p.Name,
-                    Content = p.Intentions ?? string.Empty
-                })
+                .Select(p => new { p.Id, p.Name })
                 .FirstOrDefaultAsync();
 
             if (parish == null)
@@ -148,17 +189,37 @@ namespace WebAPI
                 return NotFound("Nie znaleziono parafii.");
             }
 
-            return Ok(parish);
+            var intention = await _context.ParishIntentions
+                .AsNoTracking()
+                .Where(pi => pi.ParishId == parishId && pi.Month == resolvedMonth)
+                .Select(pi => pi.Content)
+                .FirstOrDefaultAsync();
+
+            return Ok(new
+            {
+                ParishId = parish.Id,
+                ParishName = parish.Name,
+                Month = resolvedMonth,
+                Content = intention ?? string.Empty
+            });
         }
 
         /// <summary>
-        /// Zapisuje treść intencji parafialnych (HTML) dla wskazanej parafii.
+        /// Zapisuje treść intencji parafialnych (HTML) dla wskazanej parafii i miesiąca (1–12).
         /// Dostępne wyłącznie dla administratora (dowolna parafia) oraz głównego zelatora (wyłącznie własna parafia).
         /// </summary>
         [Authorize(Roles = "0,1")]
         [HttpPut("intentions/{parishId}")]
-        public async Task<IActionResult> UpdateParishIntentions(int parishId, [FromBody] UpdateParishIntentionsRequest request)
+        public async Task<IActionResult> UpdateParishIntentions(
+            int parishId,
+            [FromBody] UpdateParishIntentionsRequest request,
+            [FromQuery] int? month = null)
         {
+            if (!TryResolveMonth(month ?? request?.Month, out int resolvedMonth))
+            {
+                return BadRequest("Nieprawidłowy miesiąc (dozwolone wartości 1–12).");
+            }
+
             if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out int actorId))
             {
                 return Unauthorized();
@@ -190,53 +251,87 @@ namespace WebAPI
                 normalized = string.Empty;
             }
 
-            parish.Intentions = normalized;
+            var entry = await _context.ParishIntentions
+                .FirstOrDefaultAsync(pi => pi.ParishId == parishId && pi.Month == resolvedMonth);
+
+            if (entry == null)
+            {
+                entry = new WebAPI.Models.ParishIntention
+                {
+                    ParishId = parishId,
+                    Month = resolvedMonth,
+                    Content = normalized,
+                    UpdatedAt = DateTime.UtcNow
+                };
+                _context.ParishIntentions.Add(entry);
+            }
+            else
+            {
+                entry.Content = normalized;
+                entry.UpdatedAt = DateTime.UtcNow;
+            }
+
             await _context.SaveChangesAsync();
 
             return Ok(new
             {
                 ParishId = parish.Id,
                 ParishName = parish.Name,
-                Content = parish.Intentions
+                Month = resolvedMonth,
+                Content = entry.Content
             });
         }
 
         /// <summary>
-        /// Pobiera globalną treść intencji papieskich (HTML) widoczną dla każdego użytkownika aplikacji.
+        /// Pobiera treść intencji papieskich (HTML) dla wskazanego miesiąca (1–12).
+        /// Gdy parametr <paramref name="month"/> nie jest podany, API automatycznie zwraca intencję dla bieżącego miesiąca.
         /// </summary>
         [AllowAnonymous]
         [HttpGet("papal-intentions")]
-        public async Task<IActionResult> GetPapalIntentions()
+        public async Task<IActionResult> GetPapalIntentions([FromQuery] int? month = null)
         {
+            if (!TryResolveMonth(month, out int resolvedMonth))
+            {
+                return BadRequest("Nieprawidłowy miesiąc (dozwolone wartości 1–12).");
+            }
+
             var entry = await _context.PapalIntentions
                 .AsNoTracking()
-                .FirstOrDefaultAsync(p => p.Id == 1);
+                .FirstOrDefaultAsync(p => p.Id == resolvedMonth);
 
             return Ok(new
             {
+                Month = resolvedMonth,
                 Content = entry?.Content ?? string.Empty
             });
         }
 
         /// <summary>
-        /// Zapisuje globalną treść intencji papieskich (HTML). Dostępne wyłącznie dla administratora (rola 0).
+        /// Zapisuje treść intencji papieskich (HTML) dla wskazanego miesiąca (1–12). Dostępne wyłącznie dla administratora (rola 0).
         /// </summary>
         [Authorize(Roles = "0")]
         [HttpPut("papal-intentions")]
-        public async Task<IActionResult> UpdatePapalIntentions([FromBody] UpdateParishIntentionsRequest request)
+        public async Task<IActionResult> UpdatePapalIntentions(
+            [FromBody] UpdateParishIntentionsRequest request,
+            [FromQuery] int? month = null)
         {
+            if (!TryResolveMonth(month ?? request?.Month, out int resolvedMonth))
+            {
+                return BadRequest("Nieprawidłowy miesiąc (dozwolone wartości 1–12).");
+            }
+
             string normalized = request?.Content?.Trim() ?? string.Empty;
             if (normalized == "<p><br></p>")
             {
                 normalized = string.Empty;
             }
 
-            var entry = await _context.PapalIntentions.FirstOrDefaultAsync(p => p.Id == 1);
+            var entry = await _context.PapalIntentions.FirstOrDefaultAsync(p => p.Id == resolvedMonth);
             if (entry == null)
             {
                 entry = new WebAPI.Models.PapalIntention
                 {
-                    Id = 1,
+                    Id = resolvedMonth,
                     Content = normalized,
                     UpdatedAt = DateTime.UtcNow
                 };
@@ -252,6 +347,7 @@ namespace WebAPI
 
             return Ok(new
             {
+                Month = resolvedMonth,
                 Content = entry.Content
             });
         }

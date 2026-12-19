@@ -24,11 +24,13 @@ namespace WebAPI.Data
         public DbSet<UsersRosary> UsersRosary { get; set; }
         public DbSet<RosaryMessages> RosaryMessages { get; set; }
         public DbSet<Parish> Parishes { get; set; }
+        public DbSet<ParishIntention> ParishIntentions { get; set; }
         public DbSet<PapalIntention> PapalIntentions { get; set; }
         public DbSet<ExternalMember> ExternalMembers { get; set; }
         public DbSet<UserConsent> UserConsents { get; set; }
         public DbSet<ErrorReport> ErrorReports { get; set; }
         public DbSet<UserDeviceToken> UserDeviceTokens { get; set; }
+        public DbSet<LeaderChatMessage> LeaderChatMessages { get; set; }
 
         /// <summary>
         /// Konfiguruje mapowanie encji na tabele bazy danych MySQL, klucze obce w tabeli łączącej <c>UsersRosary</c>
@@ -78,6 +80,19 @@ namespace WebAPI.Data
                     .HasColumnType("longtext");
             });
 
+            modelBuilder.Entity<ParishIntention>(entity =>
+            {
+                entity.ToTable("ParishIntentions");
+                entity.Property(p => p.Content)
+                    .HasColumnType("longtext");
+                entity.HasIndex(p => new { p.ParishId, p.Month })
+                    .IsUnique();
+                entity.HasOne(p => p.Parish)
+                    .WithMany()
+                    .HasForeignKey(p => p.ParishId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
             modelBuilder.Entity<PapalIntention>(entity =>
             {
                 entity.ToTable("PapalIntentions");
@@ -108,6 +123,18 @@ namespace WebAPI.Data
                     .WithMany()
                     .HasForeignKey(t => t.UserId)
                     .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<LeaderChatMessage>(entity =>
+            {
+                entity.ToTable("LeaderChatMessages");
+                entity.Property(m => m.AuthorName)
+                    .HasMaxLength(200);
+                entity.Property(m => m.ParishName)
+                    .HasMaxLength(255);
+                entity.Property(m => m.MessageBody)
+                    .HasColumnType("longtext");
+                entity.HasIndex(m => m.CreatedAt);
             });
         }
     }

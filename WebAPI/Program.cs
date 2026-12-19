@@ -263,6 +263,19 @@ try
         );";
     await papalTableCmd.ExecuteNonQueryAsync();
 
+    using var parishIntentionsCmd = conn.CreateCommand();
+    parishIntentionsCmd.CommandText = @"
+        CREATE TABLE IF NOT EXISTS ParishIntentions (
+            Id INT AUTO_INCREMENT PRIMARY KEY,
+            ParishId INT NOT NULL,
+            Month INT NOT NULL,
+            Content LONGTEXT NULL,
+            UpdatedAt DATETIME NULL,
+            UNIQUE KEY UX_ParishIntentions_Parish_Month (ParishId, Month),
+            CONSTRAINT FK_ParishIntentions_Parishes FOREIGN KEY (ParishId) REFERENCES Parishes(Id) ON DELETE CASCADE
+        );";
+    await parishIntentionsCmd.ExecuteNonQueryAsync();
+
     using var tokensTableCmd = conn.CreateCommand();
     tokensTableCmd.CommandText = @"
         CREATE TABLE IF NOT EXISTS UserDeviceTokens (
@@ -276,6 +289,20 @@ try
             CONSTRAINT FK_UserDeviceTokens_Users FOREIGN KEY (UserId) REFERENCES Users(Id) ON DELETE CASCADE
         );";
     await tokensTableCmd.ExecuteNonQueryAsync();
+
+    using var leaderChatTableCmd = conn.CreateCommand();
+    leaderChatTableCmd.CommandText = @"
+        CREATE TABLE IF NOT EXISTS LeaderChatMessages (
+            Id INT AUTO_INCREMENT PRIMARY KEY,
+            AuthorUserId INT NOT NULL,
+            AuthorName VARCHAR(200) NOT NULL,
+            AuthorRole INT NOT NULL,
+            ParishName VARCHAR(255) NULL,
+            MessageBody LONGTEXT NOT NULL,
+            CreatedAt DATETIME NOT NULL,
+            KEY IX_LeaderChatMessages_CreatedAt (CreatedAt)
+        );";
+    await leaderChatTableCmd.ExecuteNonQueryAsync();
 }
 catch (Exception ex)
 {

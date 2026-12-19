@@ -138,9 +138,7 @@ namespace WebAPI.Services
                     return;
                 }
 
-                string title = string.IsNullOrWhiteSpace(rosaryName)
-                    ? "Nowa wiadomość w róży"
-                    : $"Nowa wiadomość — {rosaryName}";
+                const string title = "Nowa wiadomość";
 
                 string body = string.IsNullOrWhiteSpace(messageTitle)
                     ? "Otwórz aplikację, aby przeczytać ogłoszenie."
@@ -151,78 +149,160 @@ namespace WebAPI.Services
                     body = body.Substring(0, 137) + "...";
                 }
 
-                var invalidTokens = new List<string>();
-                const int batchSize = 500;
-
-                for (int offset = 0; offset < tokens.Count; offset += batchSize)
+                var data = new Dictionary<string, string>
                 {
-                    var batch = tokens.Skip(offset).Take(batchSize).ToList();
-                    var multicast = new MulticastMessage
-                    {
-                        Tokens = batch,
-                        Notification = new Notification
-                        {
-                            Title = title,
-                            Body = body
-                        },
-                        Data = new Dictionary<string, string>
-                        {
-                            ["type"] = "rosary_message",
-                            ["rosaryId"] = rosaryId.ToString(),
-                            ["rosaryName"] = rosaryName ?? string.Empty
-                        },
-                        Android = new AndroidConfig
-                        {
-                            Priority = Priority.High,
-                            Notification = new AndroidNotification
-                            {
-                                ChannelId = "rosary_messages",
-                                Sound = "default"
-                            }
-                        },
-                        Apns = new ApnsConfig
-                        {
-                            Aps = new Aps
-                            {
-                                Sound = "default"
-                            }
-                        }
-                    };
+                    ["type"] = "rosary_message",
+                    ["rosaryId"] = rosaryId.ToString(),
+                    ["rosaryName"] = rosaryName ?? string.Empty,
+                    ["title"] = title,
+                    ["body"] = body
+                };
 
-                    var response = await FirebaseMessaging.DefaultInstance.SendEachForMulticastAsync(multicast, cancellationToken);
-                    if (response.FailureCount > 0)
-                    {
-                        for (int i = 0; i < response.Responses.Count; i++)
-                        {
-                            var sendResp = response.Responses[i];
-                            if (!sendResp.IsSuccess && sendResp.Exception is FirebaseMessagingException fmEx)
-                            {
-                                if (fmEx.MessagingErrorCode == MessagingErrorCode.Unregistered ||
-                                    fmEx.MessagingErrorCode == MessagingErrorCode.InvalidArgument)
-                                {
-                                    invalidTokens.Add(batch[i]);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (invalidTokens.Count > 0)
-                {
-                    var staleRows = await db.UserDeviceTokens
-                        .Where(t => invalidTokens.Contains(t.Token))
-                        .ToListAsync(cancellationToken);
-
-                    if (staleRows.Count > 0)
-                    {
-                        db.UserDeviceTokens.RemoveRange(staleRows);
-                        await db.SaveChangesAsync(cancellationToken);
-                    }
-                }
+                await SendMulticastAndCleanupAsync(db, tokens, title, body, data, cancellationToken);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Błąd podczas wysyłki powiadomienia push dla róży {RosaryId}.", rosaryId);
+            }
+        }
+
+        /// <summary>
+        /// Wysyła powiadomienie push o nowej wiadomości na czacie zelatorów głównych i administratorów
+        /// do wszystkich użytkowników z rolą 0 (Administrator) lub 1 (Zelator główny) poza autorem.
+        /// </summary>
+        public async Task SendLeaderChatMessageAsync(
+            int messageId,
+            string authorName,
+            string messageBody,
+            int authorUserId,
+            CancellationToken cancellationToken = default)
+        {
+            if (!EnsureInitialized())
+            {
+                return;
+            }
+
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+
+                var tokens = await db.UserDeviceTokens
+                    .AsNoTracking()
+                    .Where(t => db.Users.Any(u =>
+                        u.Id == t.UserId &&
+                        u.Id != authorUserId &&
+                        (u.Role == 0 || u.Role == 1)))
+                    .Select(t => t.Token)
+                    .Distinct()
+                    .ToListAsync(cancellationToken);
+
+                if (tokens.Count == 0)
+                {
+                    return;
+                }
+
+                const string title = "Czat zelatorów";
+
+                string cleanBody = (messageBody ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
+                string sender = string.IsNullOrWhiteSpace(authorName) ? "Użytkownik" : authorName.Trim();
+                string body = string.IsNullOrWhiteSpace(cleanBody)
+                    ? $"{sender} wysłał(a) nową wiadomość."
+                    : $"{sender}: {cleanBody}";
+
+                if (body.Length > 140)
+                {
+                    body = body.Substring(0, 137) + "...";
+                }
+
+                var data = new Dictionary<string, string>
+                {
+                    ["type"] = "leader_chat",
+                    ["messageId"] = messageId.ToString(),
+                    ["title"] = title,
+                    ["body"] = body
+                };
+
+                await SendMulticastAndCleanupAsync(db, tokens, title, body, data, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Błąd podczas wysyłki powiadomienia push dla czatu zelatorów (wiadomość {MessageId}).", messageId);
+            }
+        }
+
+        private static async Task SendMulticastAndCleanupAsync(
+            ApplicationDbContext db,
+            List<string> tokens,
+            string title,
+            string body,
+            Dictionary<string, string> data,
+            CancellationToken cancellationToken)
+        {
+            var sentAtUtc = DateTime.UtcNow;
+            var invalidTokens = new List<string>();
+            const int batchSize = 500;
+
+            for (int offset = 0; offset < tokens.Count; offset += batchSize)
+            {
+                var batch = tokens.Skip(offset).Take(batchSize).ToList();
+                var multicast = new MulticastMessage
+                {
+                    Tokens = batch,
+                    Notification = new Notification
+                    {
+                        Title = title,
+                        Body = body
+                    },
+                    Data = data,
+                    Android = new AndroidConfig
+                    {
+                        Priority = Priority.High,
+                        Notification = new AndroidNotification
+                        {
+                            ChannelId = "rosary_messages",
+                            Sound = "default",
+                            EventTimestamp = sentAtUtc
+                        }
+                    },
+                    Apns = new ApnsConfig
+                    {
+                        Aps = new Aps
+                        {
+                            Sound = "default"
+                        }
+                    }
+                };
+
+                var response = await FirebaseMessaging.DefaultInstance.SendEachForMulticastAsync(multicast, cancellationToken);
+                if (response.FailureCount > 0)
+                {
+                    for (int i = 0; i < response.Responses.Count; i++)
+                    {
+                        var sendResp = response.Responses[i];
+                        if (!sendResp.IsSuccess && sendResp.Exception is FirebaseMessagingException fmEx)
+                        {
+                            if (fmEx.MessagingErrorCode == MessagingErrorCode.Unregistered ||
+                                fmEx.MessagingErrorCode == MessagingErrorCode.InvalidArgument)
+                            {
+                                invalidTokens.Add(batch[i]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (invalidTokens.Count > 0)
+            {
+                var staleRows = await db.UserDeviceTokens
+                    .Where(t => invalidTokens.Contains(t.Token))
+                    .ToListAsync(cancellationToken);
+
+                if (staleRows.Count > 0)
+                {
+                    db.UserDeviceTokens.RemoveRange(staleRows);
+                    await db.SaveChangesAsync(cancellationToken);
+                }
             }
         }
     }

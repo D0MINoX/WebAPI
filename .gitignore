@@ -376,3 +376,5 @@ WebAPI/appsettings.*.local.json
 *.key
 *.pem
 *.crt
+firebase-adminsdk.json
+*-firebase-adminsdk-*.json
