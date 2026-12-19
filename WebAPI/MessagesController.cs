@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
 using WebAPI.Data;
 using WebAPI.Models;
+using WebAPI.Services;
 
 namespace WebAPI
 {
@@ -17,14 +18,17 @@ namespace WebAPI
     {
         private static readonly TimeZoneInfo MessageTimeZone = TimeZoneInfo.FindSystemTimeZoneById("Europe/Warsaw");
         private readonly ApplicationDbContext _context;
+        private readonly PushNotificationService _pushService;
 
         /// <summary>
         /// Inicjalizuje nową instancję kontrolera <see cref="MessagesController"/>.
         /// </summary>
         /// <param name="context">Kontekst bazy danych udostępniający tabele wiadomości, róż oraz członków zewnętrznych.</param>
-        public MessagesController(ApplicationDbContext context)
+        /// <param name="pushService">Serwis wysyłki powiadomień push FCM dla członków róży.</param>
+        public MessagesController(ApplicationDbContext context, PushNotificationService pushService)
         {
             _context = context;
+            _pushService = pushService;
         }
 
         /// <summary>
@@ -75,7 +79,12 @@ namespace WebAPI
                 return Forbid();
             }
 
-            if (!await _context.Rosary.AnyAsync(rosary => rosary.Id == request.RosaryId))
+            string? rosaryName = await _context.Rosary
+                .Where(rosary => rosary.Id == request.RosaryId)
+                .Select(rosary => rosary.Name)
+                .FirstOrDefaultAsync();
+
+            if (rosaryName == null)
             {
                 return NotFound("Nie znaleziono wskazanej róży różańcowej.");
             }
@@ -85,16 +94,24 @@ namespace WebAPI
                 return BadRequest("Tytuł i treść wiadomości są wymagane.");
             }
 
+            string trimmedTitle = request.MessageTitle.Trim();
             _context.RosaryMessages.Add(new RosaryMessages
             {
                 RosaryId = request.RosaryId,
-                MessageTitle = request.MessageTitle.Trim(),
+                MessageTitle = trimmedTitle,
                 MessageBody = request.MessageBody.Trim(),
                 AuthorName = User.Identity?.Name ?? "Użytkownik",
                 CreatedAt = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, MessageTimeZone)
             });
 
             await _context.SaveChangesAsync();
+
+            _ = Task.Run(() => _pushService.SendNewRosaryMessageAsync(
+                request.RosaryId,
+                rosaryName,
+                trimmedTitle,
+                userId));
+
             return Ok();
         }
 
